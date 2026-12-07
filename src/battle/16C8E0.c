@@ -428,6 +428,18 @@ void btl_draw_ui(void) {
     s32 changed = false;
     s32 state;
 
+#if defined(MIYOO_A30)
+    // The battle-start fade owns a full-screen black overlay. While it is fully
+    // black, still run the state-specific draw below (those functions advance
+    // BattleScreenFadeAmt and remove the overlay), but keep the HUD off the
+    // black frame. Suppressing the whole btl_draw_ui call used to freeze the
+    // fade for first-strike battles, leaving the screen black for the rest of
+    // the battle.
+    const bool hideUi = BattleScreenFadeAmt >= 255;
+#else
+    const bool hideUi = false;
+#endif
+
     state = gBattleState;
     if (gBattleState != gLastDrawBattleState) {
         state = gLastDrawBattleState;
@@ -436,17 +448,21 @@ void btl_draw_ui(void) {
     } else {
         switch (state) {
             case BATTLE_STATE_INVALID:
-                btl_update_starpoints_display();
-                btl_draw_enemy_health_bars();
-                draw_status_ui();
+                if (!hideUi) {
+                    btl_update_starpoints_display();
+                    btl_draw_enemy_health_bars();
+                    draw_status_ui();
+                }
                 return;
             case BATTLE_STATE_NONE:
                 return;
         }
     }
 
-    btl_update_starpoints_display();
-    btl_draw_enemy_health_bars();
+    if (!hideUi) {
+        btl_update_starpoints_display();
+        btl_draw_enemy_health_bars();
+    }
 
     if (!changed) {
         switch (state) {
@@ -548,8 +564,10 @@ void btl_draw_ui(void) {
                 break;
         }
     }
-    btl_popup_messages_draw_ui();
-    draw_status_ui();
+    if (!hideUi) {
+        btl_popup_messages_draw_ui();
+        draw_status_ui();
+    }
 }
 
 void btl_render_actors(void) {

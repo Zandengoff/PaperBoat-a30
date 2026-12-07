@@ -8,6 +8,8 @@
 #include <string.h>
 #include "port/patches/Patches.h"
 
+extern "C" void* asset_arena_alloc(size_t size);
+
 #include "MapTextureMeta.inc.c"
 
 extern "C" {
@@ -66,7 +68,7 @@ static void port_build_texture_header(TextureHeader* h, const MapTexMeta* m) {
     h->auxCombineSubType = m->auxCombineSubType;
 }
 
-static void* port_get_tex_resource(const char* archive, const char* name, const char* suffix) {
+static int port_has_tex_resource(const char* archive, const char* name, const char* suffix) {
     char path[128];
 
     if (suffix != NULL) {
@@ -74,7 +76,7 @@ static void* port_get_tex_resource(const char* archive, const char* name, const 
     } else {
         snprintf(path, sizeof(path), "__OTR__textures/%s/%s", archive, name);
     }
-    return GameEngine_GetDataExact(path);
+    return GameEngine_HasDataExact(path);
 }
 
 typedef struct NamedLevel {
@@ -151,7 +153,9 @@ IMG_PTR port_tex_named_level(IMG_PTR raster, const char* suffix) {
     entry->base = base;
     entry->suffix = suffix;
     entry->hash = hash;
-    entry->path = (char*) malloc(len);
+    // The path is stored in game structures and compared by pointer later, so it
+    // must live in game-owned (save-state) memory rather than the host heap.
+    entry->path = (char*) asset_arena_alloc(len);
     snprintf(entry->path, len, "%s%s", base, suffix);
     named_level_index_insert(sNamedLevelCount);
     sNamedLevelCount++;
@@ -160,7 +164,7 @@ IMG_PTR port_tex_named_level(IMG_PTR raster, const char* suffix) {
 
 IMG_PTR port_named_image(const char* asset, const char* suffix, void* fallback) {
     IMG_PTR path = port_tex_named_level((IMG_PTR) asset, suffix);
-    if (path != NULL && GameEngine_GetDataExact((const char*) path) != NULL) {
+    if (path != NULL && GameEngine_HasDataExact((const char*) path)) {
         return path;
     }
     return (IMG_PTR) fallback;
@@ -252,7 +256,19 @@ static void port_load_one_texture(const char* archive, const MapTexMeta* meta, s
     // (make_texture_gfx's plain path); Fast3D keeps a slot's banks contiguous itself.
     handle->combinedPalette = NULL;
 
-    handle->gfx = (Gfx*) malloc(MAX_TEXTURE_GFX_CMDS * sizeof(Gfx));
+    // Game-owned: the pointer is stored in the texture handle (save-state memory).
+    handle->gfx = (Gfx*) asset_arena_alloc(MAX_TEXTURE_GFX_CMDS * sizeof(Gfx));
+    if (handle->gfx == NULL) {
+        // The arena is exhausted. Keep the game running rather than writing
+        // display-list commands through a null pointer; this texture simply
+        // will not be part of the save-state image.
+        static int sLoggedHeapFallback = 0;
+        if (!sLoggedHeapFallback) {
+            sLoggedHeapFallback = 1;
+            GameEngine_LogInfo("[maptex] asset arena exhausted; using heap for texture gfx");
+        }
+        handle->gfx = (Gfx*) malloc(MAX_TEXTURE_GFX_CMDS * sizeof(Gfx));
+    }
     gfxCursor = handle->gfx;
     memcpy(&handle->header, &header, sizeof(header));
 
@@ -294,7 +310,7 @@ port_load_texture_for_node(const char* archive, const MapTexMeta* meta, u32 coun
         return;
     }
 
-    if (port_get_tex_resource(archive, meta[idx].name, NULL) == NULL) {
+    if (!port_has_tex_resource(archive, meta[idx].name, NULL)) {
         GameEngine_LogInfo("[maptex] MISSING resource arc=%s name=%s -> textureID=0", archive, meta[idx].name);
         (*gCurrentModelTreeNodeInfo)[TreeIterPos].textureID = 0;
         return;

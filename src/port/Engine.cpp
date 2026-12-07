@@ -13,6 +13,18 @@
 #include "port/os/OS.h"
 #include "port/DevTools/ThreadWatchdog.h"
 #include "port/TextureCache.h"
+#include "port/SaveState.h"
+#include "port/A30Controls.h"
+#if defined(MIYOO_A30)
+#include "port/A30BootScreen.h"
+#endif
+
+// Game globals/types needed by the cross-session warp (common.h is too
+// macro-heavy to include in this C++ translation unit).
+extern "C" {
+extern GameStatus* gGameStatusPtr;
+extern PlayerStatus gPlayerStatus;
+}
 #include "src/Companion.h"
 #include "ui/PaperboatGui.hpp"
 #include "ui/PaperboatModMenuWindow.h"
@@ -24,6 +36,10 @@
 #include <cstring>
 #include <unistd.h>
 #endif
+#if defined(MIYOO_A30)
+#include <GLES2/gl2.h>
+#endif
+
 #include <BS_thread_pool.hpp>
 #include <algorithm>
 #include <atomic>
@@ -45,12 +61,18 @@
 #include <libultraship.h>
 #include <libultraship/controller/controldeck/ControlDeck.h>
 #include <ship/controller/controldevice/controller/mapping/sdl/SDLButtonToAxisDirectionMapping.h>
+#include <ship/controller/controldeck/ControlDeck.h>
+#include <ship/controller/controldevice/controller/Controller.h>
+#include <ship/controller/controldevice/controller/ControllerButton.h>
+#include <ship/controller/controldevice/controller/mapping/keyboard/KeyboardKeyToButtonMapping.h>
+#include <ship/controller/controldevice/controller/mapping/keyboard/KeyboardKeyToAxisDirectionMapping.h>
 #include <libultraship/controller/controldevice/controller/mapping/ControllerDefaultMappings.h>
 #include <mutex>
 #include <optional>
 #include <string_view>
 #include <ship/resource/factory/BlobFactory.h>
 #include <ship/audio/Audio.h>
+#include <ship/audio/SDLAudioPlayer.h>
 #include <ship/config/Config.h>
 #include <ship/config/ConsoleVariable.h>
 #include <ship/debug/Console.h>
@@ -70,6 +92,7 @@
 #include <ship/window/gui/resource/Font.h>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 // The decomp EVT script API defines a function-like `Add(VAR, VALUE)` macro that
 // swallows ComponentList::Add(). Engine.cpp does not build EVT scripts, so we drop it.
@@ -206,6 +229,11 @@ GameEngine::GameEngine() {
     this->context->InitConsoleVariables();
 
     this->context->InitControlDeck(std::make_shared<LUS::ControlDeck>());
+#if defined(MIYOO_A30)
+    // Paper Mario's controller layout (see port/A30Controls.cpp), applied to the
+    // control deck and persisted; the menu's CONTROLS screen edits the same table.
+    A30Controls::Init();
+#endif
     this->context->InitResourceManager(
         portArchiveExists ? std::vector<std::string> { assets_path } : std::vector<std::string> {}, {}, 3
     );
@@ -228,6 +256,27 @@ GameEngine::GameEngine() {
     this->context->InitFileDropMgr();
 
     PaperboatGui::SetupMenu();
+#if defined(MIYOO_A30)
+    // Load the save-state range table (state_ranges.bin, generated from the
+    // linker map). Missing file just disables save-state support.
+    if (PaperboatSaveState::Init()) {
+        SPDLOG_INFO("[a30] save states ready");
+    } else {
+        SPDLOG_WARN("[a30] save states unavailable: {}", PaperboatSaveState::LastError());
+    }
+#endif
+
+#if defined(MIYOO_A30)
+    // A30: never start with the Port Menu covering the game. A stale
+    // paperboat.cfg.json from another machine can persist it as visible.
+    if (auto* a30Wnd = this->context->GetWindow().get()) {
+        if (auto* a30Gui = a30Wnd->GetGui().get()) {
+            if (auto a30Menu = a30Gui->GetGuiWindow("Port Menu")) {
+                a30Menu->Hide(); // Hide() -> SetVisibility(false) -> CVar sync
+            }
+        }
+    }
+#endif // MIYOO_A30
 
     if (portArchiveExists) {
         fontMono = CreateFontWithSize(16.0f, "fonts/Inconsolata-Regular.ttf");
@@ -419,6 +468,32 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
 
     std::shared_ptr<BS::thread_pool> threadPool = std::make_shared<BS::thread_pool>(1);
 
+#if defined(MIYOO_A30)
+    // The reference port's failure screen: render it for a few frames, wait for
+    // any button, then quit (port_assets_hh.c fail_screen).
+    auto a30Fail = [&](const char* l1, const char* l2, const char* l3) {
+        A30BootScreen::Fail(l1, l2, l3);
+        for (int i = 0; i < 8; i++) {
+            if (!wnd->IsFrameReady()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
+            }
+            wnd->HandleEvents();
+            gui->StartDraw();
+            wnd->StartFrame();
+            wnd->RunGuiOnly();
+            A30BootScreen::Draw();
+            gui->EndDraw();
+            wnd->EndFrame();
+        }
+        A30BootScreen::WaitForButton();
+        threadPool = nullptr;
+        gsFast3dWindow = nullptr;
+        context = nullptr;
+        exit(1);
+    };
+#endif
+
     while (!extractDone) {
         if (PaperboatGui::PopupsQueued() > 0 || extracting) {
             goto render;
@@ -567,6 +642,15 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
 #ifdef __EMSCRIPTEN__
                         promptStep = PS_WEB_CHOICE;
 #else
+#if defined(MIYOO_A30)
+                        // Handheld first run: no mouse, so go straight to the ROM
+                        // in the application directory instead of waiting on the
+                        // "Generate one now?" confirmation popup. The screen is
+                        // the reference port's first-start layout.
+                        A30BootScreen::Start();
+                        A30BootScreen::Show("Looking for your ROM", 0);
+                        promptStep = PS_LOCAL;
+#else
                         PaperboatGui::RegisterPopup(
                             "No O2R Files", "No O2R files found. Generate one now?", "Yes", "No",
                             [&]() { promptStep = PS_LOCAL; },
@@ -577,6 +661,7 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
                                 exit(0);
                             }
                         );
+#endif
 #endif
                         continue;
                     }
@@ -615,6 +700,16 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
                                 args.push_back(choice.first);
                                 found += "\n  " + choice.second;
                             }
+#if defined(MIYOO_A30)
+                            // Unattended first run: extract from the first supported
+                            // ROM found next to the executable.
+                            SPDLOG_INFO("MIYOO_A30: extracting game files from {}", args.front());
+                            A30BootScreen::SetSubtitle(
+                                std::filesystem::path(args.front()).filename().string().c_str()
+                            );
+                            A30BootScreen::Show("Reading the ROM", 0);
+                            extractStep = ES_EXTRACT_ARGS;
+#else
                             promptStep = PS_WAIT;
                             const std::string msg = "Found in the application directory:" + found
                                 + "\n\nGenerate the game files from them?";
@@ -625,8 +720,14 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
                                     promptStep = PS_FIRST;
                                 }
                             );
+#endif
                         } else {
+#if defined(MIYOO_A30)
+                            a30Fail("No Paper Mario ROM found.", "Put your USA ROM (.z64/.v64/.n64)",
+                                    "anywhere on the SD card.");
+#else
                             promptStep = PS_FIRST;
+#endif
                         }
                         continue;
                     }
@@ -635,6 +736,12 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
                             extracting = true;
                             extractStarted = true;
                             file = extract.GetRomPath();
+#if defined(MIYOO_A30)
+                            A30BootScreen::SetSubtitle(
+                                std::filesystem::path(file).filename().string().c_str()
+                            );
+                            A30BootScreen::Show("Extracting", 0);
+#endif
                             threadPool->submit_task([&]() -> void {
                                 extract.GenerateOTR(extractCount, totalExtract, "boat");
                                 extracting = false;
@@ -663,6 +770,12 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
             case ES_EXTRACT_ARGS: {
 #if !defined(__SWITCH__) && !defined(__WIIU__)
                 if (args.size() == 0) {
+#if defined(MIYOO_A30)
+                    // The reference first start runs straight on; there is no
+                    // "run PaperBoat?" prompt on the handheld.
+                    extractStep = ES_VERIFY;
+                    break;
+#else
                     PaperboatGui::RegisterPopup(
                         "Run PaperBoat", "All files have been processed. Run PaperBoat?", "Yes", "No",
                         [&]() {
@@ -681,16 +794,24 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
                         }
                     );
                     break;
+#endif
                 }
                 file = args.at(0);
                 args.erase(args.begin());
                 extract = GameExtractor();
+#if defined(MIYOO_A30)
+                A30BootScreen::SetSubtitle(std::filesystem::path(file).filename().string().c_str());
+                A30BootScreen::Show("Reading the ROM", 0);
+#endif
                 if (extract.RunStandalone(file)) {
                     std::string archive = "pm64.o2r";
                     if (std::filesystem::exists(Ship::Context::GetAppDirectoryPath("boat") + "/" + archive)) {
                         std::string msg = "Archive for current ROM, " + archive + ", already exists.\nExtract again?";
                         PaperboatGui::RegisterPopup("Confirm Re-extract", msg.c_str(), "Yes", "No", [&]() {
                             extracting = true;
+#if defined(MIYOO_A30)
+                            A30BootScreen::Show("Extracting", 0);
+#endif
                             threadPool->submit_task([&]() -> void {
                                 extract.GenerateOTR(extractCount, totalExtract, "boat");
                                 extracting = false;
@@ -698,14 +819,21 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
                         });
                     } else {
                         extracting = true;
+#if defined(MIYOO_A30)
+                        A30BootScreen::Show("Extracting", 0);
+#endif
                         threadPool->submit_task([&]() -> void {
                             extract.GenerateOTR(extractCount, totalExtract, "boat");
                             extracting = false;
                         });
                     }
                 } else {
+#if defined(MIYOO_A30)
+                    a30Fail("This isn't the expected ROM data.", "It must be the US (NTSC) cart.", nullptr);
+#else
                     const std::string msg = "File\n" + file + "\nis not a ROM or does not match supported ROMs.";
                     PaperboatGui::RegisterPopup("PaperBoat ROM Error", msg.c_str());
+#endif
                 }
 #else
                 extractStep = ES_VERIFY;
@@ -714,6 +842,10 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
             }
             case ES_VERIFY: {
                 if (!AnyRomArchiveExists()) {
+#if defined(MIYOO_A30)
+                    a30Fail("This isn't the expected ROM data.", "It must be the US (NTSC) cart.", nullptr);
+                    continue;
+#else
                     if (PaperboatGui::PopupsQueued() == 0) {
                         std::string errorMsg;
                         if (!GameExtractor::sLastError.empty()) {
@@ -742,7 +874,13 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
                         });
                     }
                     continue;
+#endif
                 }
+#if defined(MIYOO_A30)
+                if (A30BootScreen::Active()) {
+                    A30BootScreen::Show("Starting the game", 99);
+                }
+#endif
                 extractDone = true;
                 continue;
             }
@@ -768,9 +906,21 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
             continue;
         }
 
+#if defined(MIYOO_A30)
+        if (A30BootScreen::Active() && extracting) {
+            const size_t total = totalExtract.load();
+            const size_t done = extractCount.load();
+            int pct = total > 0 ? (int) ((uint64_t) done * 90u / (uint64_t) total) : 0;
+            if (pct > 90) {
+                pct = 90;
+            }
+            A30BootScreen::Show("Extracting", pct);
+        }
+#endif
         gui->StartDraw();
         wnd->StartFrame();
         wnd->RunGuiOnly();
+#if !defined(MIYOO_A30)
         if (extracting && !ImGui::IsPopupOpen("ROM Extraction")) {
             ImGui::OpenPopup("ROM Extraction");
         }
@@ -821,10 +971,39 @@ void GameEngine::RunExtract(int argc, char* argv[]) {
             ImGui::PopStyleColor(3);
             ImGui::PopStyleVar(2);
         }
+#endif
+#if defined(MIYOO_A30)
+        A30BootScreen::Draw();
+#endif
         gui->EndDraw();
         wnd->EndFrame();
         ImGui::PopStyleColor(2);
     }
+
+#if defined(MIYOO_A30)
+    if (A30BootScreen::Active()) {
+        const auto showStage = [&](const char* stage, int pct, int ms) {
+            A30BootScreen::Show(stage, pct);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+            while (std::chrono::steady_clock::now() < until) {
+                if (!wnd->IsFrameReady()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    continue;
+                }
+                wnd->HandleEvents();
+                gui->StartDraw();
+                wnd->StartFrame();
+                wnd->RunGuiOnly();
+                A30BootScreen::Draw();
+                gui->EndDraw();
+                wnd->EndFrame();
+            }
+        };
+        showStage("Starting the game", 99, 700);
+        showStage("Done", 100, 600);
+        A30BootScreen::Finish();
+    }
+#endif
 
     threadPool = nullptr;
 
@@ -1015,15 +1194,32 @@ void GameEngine::StartFrame() const {
 }
 
 uint32_t GameEngine::GetInterpolationFPS() {
-    if (CVarGetInteger(CVAR_SETTING("MatchRefreshRate"), 0)) {
+#if defined(MIYOO_A30)
+    // The A30 panel mode never changes, and GetCurrentRefreshRate() goes through
+    // the SDL mali backend (SDL_GetCurrentDisplayMode). This is called twice per
+    // rendered frame, so query it once.
+    static uint32_t sA30RefreshRate = 0;
+    const auto refreshRate = []() -> uint32_t {
+        if (sA30RefreshRate == 0) {
+            sA30RefreshRate = Ship::Context::GetRawInstance()->GetWindow()->GetCurrentRefreshRate();
+        }
+        return sA30RefreshRate;
+    };
+#else
+    const auto refreshRate = []() -> uint32_t {
         return Ship::Context::GetRawInstance()->GetWindow()->GetCurrentRefreshRate();
+    };
+#endif
+
+    if (CVarGetInteger(CVAR_SETTING("MatchRefreshRate"), 0)) {
+        return refreshRate();
     }
 
     if (CVarGetInteger(CVAR_VSYNC_ENABLED, 1)
         || !Ship::Context::GetRawInstance()->GetWindow()->CanDisableVerticalSync())
     {
         return std::min<uint32_t>(
-            Ship::Context::GetRawInstance()->GetWindow()->GetCurrentRefreshRate(),
+            refreshRate(),
             CVarGetInteger(CVAR_SETTING("InterpolationFPS"), 30)
         );
     }
@@ -1039,16 +1235,26 @@ void GameEngine::AudioInit() {
     // Must be set before create_audio_system() which reads nusched.retraceCount
     nuScCreateScheduler(0, 1);
 
-    // Start at the target queue depth; an empty queue underruns on the first
-    // hitch before it has had a chance to build.
-    {
-        std::vector<uint8_t> silence((size_t) AudioPlayerGetDesiredBuffered() * 2 * sizeof(int16_t), 0);
-        AudioPlayerPlayFrame(silence.data(), silence.size());
-    }
-
     OS_EnableThreadEntry((void*) nuAuMgr);
 
     create_audio_system();
+
+    // Prime the queue only after the audio system exists, then let the backend
+    // start consuming. On the A30 the SDL/ALSA device is opened paused, so the
+    // ~1 s between opening it and this point can no longer underrun. Two target
+    // buffer depths give the first scheduling delay some headroom.
+    {
+        const size_t frames = (size_t) AudioPlayerGetDesiredBuffered() * 2;
+        std::vector<uint8_t> silence(frames * 2 * sizeof(int16_t), 0);
+        AudioPlayerPlayFrame(silence.data(), silence.size());
+    }
+#if defined(MIYOO_A30)
+    if (auto audio = Ship::Context::GetRawInstance()->GetAudio()) {
+        if (auto player = std::dynamic_pointer_cast<Ship::SDLAudioPlayer>(audio->GetAudioPlayer())) {
+            player->StartPlayback();
+        }
+    }
+#endif
 
     ThreadWatchdog_Start();
     mAudio.running = true;
@@ -1073,6 +1279,14 @@ void GameEngine::AudioExit() {
     }
 }
 
+// Set after a state load: the display list that was in flight when the state was
+// saved is now inside game memory, but its embedded host pointers (texture paths,
+// vertex arrays) are stale after a reboot. Skip executing that queued list; the
+// game rebuilds the next frame from its buffer base (main_loop.c resets
+// gMainGfxPos every frame), so only the stale one is dropped.
+static int gA30SkipCommands = 0;
+static Gfx gA30EmptyDl[2] = {};
+
 void GameEngine::RunCommands(Gfx* Commands, const std::vector<std::unordered_map<Mtx*, MtxF>>& mtx_replacements) {
     auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(Ship::Context::GetRawInstance()->GetWindow());
 
@@ -1084,6 +1298,18 @@ void GameEngine::RunCommands(Gfx* Commands, const std::vector<std::unordered_map
 
     // Process window events for resize, mouse, keyboard events
     wnd->HandleEvents();
+
+#if defined(MIYOO_A30)
+    {
+        static bool a30LoggedGl = false;
+        if (!a30LoggedGl) {
+            a30LoggedGl = true;
+            SPDLOG_INFO("[a30] GL context: renderer='{}' version='{}' vendor='{}'",
+                        (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION),
+                        (const char*)glGetString(GL_VENDOR));
+        }
+    }
+#endif
 
     interpreter->mInterpolationIndex = 0;
 
@@ -1105,6 +1331,19 @@ void GameEngine::ProcessGfxCommands(Gfx* commands) {
 
     if (wnd == nullptr)
         return;
+
+#if defined(MIYOO_A30)
+    // Right after a state load the queued display list is the one that was in
+    // flight when the state was saved; after a reboot its embedded host pointers
+    // are stale, and even walking it (matrix collection) faults. Present an empty
+    // frame for the queued task instead; the game rebuilds a fresh list next tick.
+    if (gA30SkipCommands > 0) {
+        --gA30SkipCommands;
+        std::vector<std::unordered_map<Mtx*, MtxF>> empty(1);
+        RunCommands(&gA30EmptyDl[0], empty);
+        return;
+    }
+#endif
 
     // Set microcode handler
     wnd->SetRendererUCode(UcodeHandlers::ucode_f3dex2);
@@ -1170,6 +1409,14 @@ extern "C" void GameEngine_ClearPostPasses(void) {
 }
 
 // Raw bytes for CPU-side consumers.
+#if defined(MIYOO_A30)
+extern "C" void* asset_arena_alloc(size_t size);
+
+// Assets are copied once into the game-owned arena (see src/asset_arena.c) so
+// that pointers the game stores survive a save state across processes.
+static std::unordered_map<std::string, void*> sAssetArenaCache;
+#endif
+
 extern "C" void* GameEngine_GetDataExact(const char* name) {
     if (name == nullptr) {
         return nullptr;
@@ -1178,9 +1425,46 @@ extern "C" void* GameEngine_GetDataExact(const char* name) {
     if (GameEngine_OTRSigCheck(name)) {
         path = path.substr(7);
     }
+#if defined(MIYOO_A30)
+    if (auto it = sAssetArenaCache.find(path); it != sAssetArenaCache.end()) {
+        return it->second;
+    }
+#endif
     auto resourceMgr = Ship::Context::GetRawInstance()->GetResourceManager();
     auto res = resourceMgr->LoadResource(path, /*loadExact=*/true);
-    return res != nullptr ? resourceMgr->GetResourceRawPointer(res) : nullptr;
+    void* raw = res != nullptr ? resourceMgr->GetResourceRawPointer(res) : nullptr;
+#if defined(MIYOO_A30)
+    if (raw != nullptr && res->GetPointerSize() > 0) {
+        const size_t size = res->GetPointerSize();
+        if (void* copy = asset_arena_alloc(size)) {
+            memcpy(copy, raw, size);
+            sAssetArenaCache.emplace(path, copy);
+            return copy;
+        }
+    }
+#endif
+    return raw;
+}
+
+// Existence counterpart of GameEngine_GetDataExact. Callers that only need to
+// know whether an asset exists (map texture names, message glyphs, optional
+// "_img"/"_tlut" variants) used to call GetDataExact, which on A30 also copies
+// the whole resource into the asset arena. This asks the archive index instead.
+extern "C" int GameEngine_HasDataExact(const char* name) {
+    if (name == nullptr) {
+        return 0;
+    }
+    std::string path = name;
+    if (GameEngine_OTRSigCheck(name)) {
+        path = path.substr(7);
+    }
+    auto archiveManager = Ship::Context::GetRawInstance()->GetResourceManager()->GetArchiveManager();
+    if (archiveManager == nullptr) {
+        return 0;
+    }
+    // ResourceManager::LoadResource() accepts a resource when the exact file
+    // exists, or when a "<path>.meta" sidecar defines it.
+    return (archiveManager->HasFile(path) || archiveManager->HasFile(path + ".meta")) ? 1 : 0;
 }
 
 // Size counterpart of GameEngine_GetDataExact.
@@ -1234,6 +1518,89 @@ extern "C" uint8_t GameEngine_OTRSigCheck(const char* data) {
 }
 
 // C-callable wrapper for processing graphics commands
+#if defined(MIYOO_A30)
+// Called right after a save state has been restored into game memory. The CPU
+// side of every texture/palette just changed underneath the GPU caches, so drop
+// them and force the renderer to re-derive all per-frame state; without this the
+// frame after a load draws with stale textures and corrupted palette data.
+// Saving in the middle of a dialogue/event script captures a message printer
+// (gCurrentPrintContext) and script state that is only valid for that in-flight
+// conversation; restoring it resumes with a half-built printer and faults in
+// _show_message. Refuse to save while a message is open.
+extern "C" {
+extern void* gCurrentPrintContext;
+}
+
+extern "C" int GameEngine_A30CanSaveState(void) {
+    return gCurrentPrintContext == nullptr ? 1 : 0;
+}
+
+// Logical information stored alongside a state (used to tell whether the state
+// was written by this process: save states are same-session only).
+extern "C" int GameEngine_A30GetLogical(PaperboatSaveState::LogicalState* out) {
+    if (out == nullptr || gGameStatusPtr == nullptr) {
+        return 0;
+    }
+    out->sessionId = PaperboatSaveState::SessionId();
+    out->area = gGameStatusPtr->areaID;
+    out->map = gGameStatusPtr->mapID;
+    out->entry = gGameStatusPtr->entryID;
+    out->x = gPlayerStatus.pos.x;
+    out->y = gPlayerStatus.pos.y;
+    out->z = gPlayerStatus.pos.z;
+    out->yaw = gGameStatusPtr->playerYaw;
+    out->isWorld = (gGameStatusPtr->context == CONTEXT_WORLD) ? 1 : 0;
+    return 1;
+}
+
+// Park the decomp audio thread while a state is copied in or out: the mixer reads
+// the game audio heap, so it must not run on half-restored memory.
+extern "C" void GameEngine_A30StateLock(void) {
+    port_auBgmLock();
+}
+
+extern "C" void GameEngine_A30StateUnlock(void) {
+    port_auBgmUnlock();
+}
+
+extern "C" void GameEngine_A30MsgMode(uint32_t* out) {
+    auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(Ship::Context::GetRawInstance()->GetWindow());
+    auto interp = wnd != nullptr ? wnd->GetInterpreterWeak().lock() : nullptr;
+    if (out == nullptr || interp == nullptr || interp->mRdp == nullptr) {
+        return;
+    }
+    out[0] = (uint32_t)interp->mRdp->other_mode_l;
+    out[1] = (uint32_t)interp->mRdp->other_mode_h;
+    out[2] = (uint32_t)interp->mRdp->combine_mode;
+}
+
+extern "C" void GameEngine_A30OnStateLoaded(void) {
+    auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(Ship::Context::GetRawInstance()->GetWindow());
+    if (wnd == nullptr) {
+        return;
+    }
+    auto interp = wnd->GetInterpreterWeak().lock();
+    if (interp == nullptr) {
+        return;
+    }
+    interp->TextureCacheClear();
+    if (interp->mRdp != nullptr) {
+        interp->mRdp->textures_changed[0] = true;
+        interp->mRdp->textures_changed[1] = true;
+        interp->mRdp->palette_texture_dirty = true;
+        interp->mRdp->viewport_or_scissor_changed = true;
+    }
+    interp->mRenderingState = {};
+    gA30EmptyDl[0].words.w0 = 0xDF000000u; // G_ENDDL
+    gA30EmptyDl[0].words.w1 = 0;
+    // Every display list already queued was built before the state was saved and
+    // contains pointers from that process (texture paths, vertex arrays). Drop
+    // the whole spool plus a margin; the game rebuilds fresh lists each frame.
+    gA30SkipCommands = (int)nuGfxTaskSpool + 4;
+    SPDLOG_INFO("[a30] renderer state reset after state load");
+}
+#endif
+
 extern "C" void GameEngine_ProcessGfxCommands(Gfx* commands) {
     GameEngine::ProcessGfxCommands(commands);
 }

@@ -1,6 +1,4 @@
-#include "port/ShipInit.hpp"
 #include "port/Engine.h"
-#include "port/hooks/Events.h"
 
 #include "common.h"
 #include "port/patches/Patches.h"
@@ -33,29 +31,17 @@ static GlyphSheet sSheets[] = {
       ARRAY_COUNT(sSubtitlePaths) },
 };
 
-// load_font fills D_802F4560 from one of two palette tables; remember which so
-// the palette paths point at the right one.
-static const char* sPalettePrefix = "__OTR__charset/charset_standard_palette_";
-static char* sPalettePaths[2][80];
-static s32 sPaletteSet = 0;
-
 static char* intern_path(const char* prefix, u32 index) {
     char path[80];
     char* copy;
 
     snprintf(path, sizeof(path), "%s%u", prefix, index);
-    if (GameEngine_GetDataExact(path) == NULL) {
+    if (!GameEngine_HasDataExact(path)) {
         return NULL;
     }
     copy = (char*) malloc(strlen(path) + 1);
     strcpy(copy, path);
     return copy;
-}
-
-void port_msg_font_loaded(s32 font) {
-    sPaletteSet = font == 1 ? 1 : 0;
-    sPalettePrefix =
-        font == 1 ? "__OTR__charset/charset_subtitle_palette_" : "__OTR__charset/charset_standard_palette_";
 }
 
 IMG_PTR port_msg_glyph_raster(IMG_PTR glyph) {
@@ -70,6 +56,7 @@ IMG_PTR port_msg_glyph_raster(IMG_PTR glyph) {
                 return glyph;
             }
             if (sheet->paths[index] == NULL) {
+                // Resolve each distinct glyph to its archive path once.
                 sheet->paths[index] = intern_path(sheet->prefix, index);
                 if (sheet->paths[index] == NULL) {
                     sheet->paths[index] = (char*) glyph;
@@ -81,24 +68,23 @@ IMG_PTR port_msg_glyph_raster(IMG_PTR glyph) {
     return glyph;
 }
 
-PAL_PTR port_msg_glyph_palette(PAL_PTR palette) {
-    const u8* p = (const u8*) palette;
-    const u8* base = (const u8*) D_802F4560;
-    u32 index;
+void port_msg_whiten_menu_palettes(void) {
+    // Menu text uses MSG_PAL_WHITE (0x00) and the 0x30-0x35 label family, whose
+    // main glyph color (entry 1) is #D5D5D5. Make it pure white; 0x31 is the
+    // Star Spirits title and keeps its original tone.
+    static const u8 kMenuPalettes[] = { 0x00, 0x30, 0x32, 0x33, 0x34, 0x35 };
+    s32 i;
 
-    if (p < base || p >= base + sizeof(D_802F4560)) {
-        return palette;
+    for (i = 0; i < (s32) ARRAY_COUNT(kMenuPalettes); i++) {
+        D_802F4560[kMenuPalettes[i]][1] = 0xFFFF;
     }
-    index = (u32) (p - base) / sizeof(D_802F4560[0]);
-    if (index >= ARRAY_COUNT(sPalettePaths[0])) {
-        return palette;
-    }
-    if (sPalettePaths[sPaletteSet][index] == NULL) {
-        sPalettePaths[sPaletteSet][index] = intern_path(sPalettePrefix, index);
-        if (sPalettePaths[sPaletteSet][index] == NULL) {
-            sPalettePaths[sPaletteSet][index] = (char*) palette;
-        }
-    }
-    return (PAL_PTR) sPalettePaths[sPaletteSet][index];
 }
+
+PAL_PTR port_msg_glyph_palette(PAL_PTR palette) {
+    // D_802F4560 holds all 80 8-entry palettes contiguously, while
+    // gDPLoadTLUT_pal16 reads 16 entries (palette n and n+1). Returning the raw
+    // pointer keeps both halves correct and avoids an archive lookup per glyph.
+    return palette;
+}
+
 }

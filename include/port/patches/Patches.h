@@ -54,7 +54,7 @@ void port_prefetch_npc_anim(struct SpriteAnimData* sprite, s32 prevAnimID, s32 a
 void port_prefetch_player_anim(struct SpriteAnimData* sprite, s32 prevAnimID, s32 animID);
 
 // Message fonts (MessagePatches.c)
-void port_msg_font_loaded(s32 font);
+void port_msg_whiten_menu_palettes(void);
 IMG_PTR port_msg_glyph_raster(IMG_PTR glyph);
 PAL_PTR port_msg_glyph_palette(PAL_PTR palette);
 

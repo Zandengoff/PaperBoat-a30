@@ -136,6 +136,27 @@ ModelTreeInfoList* gCurrentModelTreeNodeInfo;
 // Maximum size for generated texture display list commands (64 Gfx entries)
 #define MAX_TEXTURE_GFX_CMDS 64
 
+// Model texture buffers used to be host-heap allocations (malloc). Their
+// pointers are stored in game structures, so a save state restored on a later
+// boot would point into freed/reallocated host memory. They now come from a
+// fixed game-owned arena: the addresses are stable (non-PIE binary) and the
+// contents are part of the save-state ranges.
+#define MODEL_ARENA_SIZE (512 * 1024)
+static u8 sModelArena[MODEL_ARENA_SIZE] ALIGNED(16);
+static size_t sModelArenaUsed;
+
+static void* model_arena_alloc(size_t size) {
+    size = (size + 15u) & ~(size_t)15u;
+    if (sModelArenaUsed + size > sizeof(sModelArena)) {
+        // Out of arena: keep working, but this buffer will not be save-stated.
+        return malloc(size);
+    }
+    void* p = &sModelArena[sModelArenaUsed];
+    sModelArenaUsed += size;
+    return p;
+}
+
+
 typedef struct FogSettings {
     /* 0x00 */ s32 enabled;
     /* 0x04 */ Color4i color;
@@ -2074,13 +2095,13 @@ void load_texture_impl(u8* srcData, TextureHandle* handle, TextureHeader* header
         && handle->palette != nullptr && handle->auxPalette != nullptr
         && header->mainBitDepth == G_IM_SIZ_4b && header->auxBitDepth == G_IM_SIZ_4b)
     {
-        handle->combinedPalette = (PAL_PTR) malloc(64); // 32 entries * 2 bytes
+        handle->combinedPalette = (PAL_PTR) model_arena_alloc(64); // 32 entries * 2 bytes
         memcpy(handle->combinedPalette, handle->palette, 32);
         memcpy((u8*)handle->combinedPalette + 32, handle->auxPalette, 32);
     }
 
     // allocate display list buffer and build texture gfx commands
-    handle->gfx = (Gfx*) malloc(MAX_TEXTURE_GFX_CMDS * sizeof(Gfx));
+    handle->gfx = (Gfx*) model_arena_alloc(MAX_TEXTURE_GFX_CMDS * sizeof(Gfx));
     gfxCursor = handle->gfx;
     memcpy(&handle->header, header, sizeof(*header));
 
@@ -4754,8 +4775,8 @@ void mdl_draw_hidden_panel_surface(Gfx** arg0, u16 treeIndex) {
 void* mdl_get_next_texture_address(s32 size) {
     // reuse scratch buffer if large enough, otherwise reallocate
     if (size > sScratchBufferSize) {
-        free(sScratchBuffer);
-        sScratchBuffer = (u8*) malloc(size);
+        // Arena memory is never freed; the scratch buffer only grows.
+        sScratchBuffer = (u8*) model_arena_alloc((size_t)size);
         sScratchBufferSize = size;
     }
     return sScratchBuffer;

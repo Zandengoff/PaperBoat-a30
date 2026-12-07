@@ -195,9 +195,19 @@ void draw_message_window(MessagePrintState* printer) {
 #if VERSION_PAL
 INCLUDE_ASM(s32, "msg_draw", appendGfx_message);
 #else
+#if defined(MIYOO_A30)
+// Set whenever a new message draw begins. HUD icons and message frames load
+// their own TLUTs into the same TMEM palette slot, so the glyph palette is no
+// longer valid after them even within the same frame.
+static s32 sMsgGlyphPaletteDirty = 1;
+#endif
+
 void appendGfx_message(MessagePrintState* printer, s16 posX, s16 posY, u16 additionalOffsetX, u16 additionalOffsetY,
                        u16 flag, u8 alpha) {
     SpriteRasterInfo sprRasterInfo;
+#if defined(MIYOO_A30)
+    sMsgGlyphPaletteDirty = 1;
+#endif
     u16 sp80bool;
     s16 sp8E;
     s16 sp96;
@@ -1713,10 +1723,29 @@ void msg_draw_char(MessagePrintState* printer, MessageDrawState* drawState, s32 
     dsdx = 1.0f / drawState->charScale.x * 1024.0f;
     dtdy = 1.0f / drawState->charScale.y * 1024.0f;
 
+#if defined(MIYOO_A30)
+    // The bubble frame and HUD icons load their own palettes into the same TMEM
+    // slot, evicting the glyph palette. Reload it once per message draw (or on
+    // a palette/frame change) rather than for every character. Each TLUT load
+    // forces a renderer Flush() on the GLES2 backend; per-character loads made
+    // message/damage labels cost hundreds of draw submissions per frame.
+    {
+        static u32 sLastGlyphFrame = 0xFFFFFFFFu;
+        static s32 sLastGlyphPalette = -1;
+        const u32 frame = (u32) gGameStatusPtr->frameCounter;
+        if (sMsgGlyphPaletteDirty || frame != sLastGlyphFrame || palette != sLastGlyphPalette) {
+            sMsgGlyphPaletteDirty = 0;
+            sLastGlyphFrame = frame;
+            sLastGlyphPalette = palette;
+            gDPLoadTLUT_pal16(gMainGfxPos++, 0, port_msg_glyph_palette(D_802F4560[palette]));
+        }
+    }
+#else
     if (drawState->printModeFlags & (MSG_PRINT_FLAG_10 | MSG_PRINT_FLAG_1)) {
         drawState->printModeFlags &= ~(MSG_PRINT_FLAG_10 | MSG_PRINT_FLAG_1);
         gDPLoadTLUT_pal16(gMainGfxPos++, 0, port_msg_glyph_palette(D_802F4560[palette]));
     }
+#endif
 
     if (messageCharset->texSize.x >= 16 && messageCharset->texSize.x % 16 == 0) {
 #if VERSION_IQUE

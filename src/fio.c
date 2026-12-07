@@ -4,6 +4,11 @@
 #include "dx/versioning.h"
 #include "dx/config.h"
 
+#if defined(MIYOO_A30)
+// Copies the RAM diagnostic log to the SD card once a save lands.
+void A30PerfFlushToDisk(void);
+#endif
+
 typedef struct SaveInfo {
     /* 0x08 */ s32 slot;
     /* 0x04 */ s32 count;
@@ -223,6 +228,9 @@ void fio_save_game(s32 saveSlot) {
         fio_fetch_saved_file_info();
         fio_erase_flash(NextAvailablePhysicalSave);
         fio_write_flash(NextAvailablePhysicalSave, (s8*)&gCurrentSaveFile, sizeof(SaveData));
+#if defined(MIYOO_A30)
+        A30PerfFlushToDisk();
+#endif
     }
 }
 

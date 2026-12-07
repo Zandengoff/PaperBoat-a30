@@ -202,7 +202,6 @@ void clear_printers(void) {
 
 void load_font(s32 font) {
     if (font != D_80155C98) {
-        port_msg_font_loaded(font);
         if (font == 0) {
 // #if VERSION_JP
 //             load_font_data(charset_kana_OFFSET, 0x5710, MsgCharImgKana);
@@ -219,6 +218,7 @@ void load_font(s32 font) {
             // memcpy needed: D_802F4560 is a 2D array (PAL_BIN[80][8]) indexed by palette number,
             // so we copy OTR data into it rather than reassigning
             memcpy(D_802F4560, LOAD_ASSET(CHARSET_STANDARD_PAL), 0x500);
+            port_msg_whiten_menu_palettes();
         } else if (font == 1) {
             memcpy(MsgCharImgTitle, LOAD_ASSET(CHARSET_TITLE), 0xF60);
             memcpy(MsgCharImgSubtitle, LOAD_ASSET(CHARSET_SUBTITLE), 0xB88);

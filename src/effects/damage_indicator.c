@@ -2,6 +2,33 @@
 #include "effects_internal.h"
 #include "assets/effects.h"
 
+#if defined(MIYOO_A30)
+#include "port/Engine.h"
+
+// First use of a damage label pulls ~50 assets out of the O2R archive on the
+// A30 and stalls a frame. Warm those resources during boot instead.
+void damage_indicator_prefetch(void) {
+    static const char* const paths[] = {
+        D_09000000_350220, D_09000200_350420, D_09000400_350620, D_09000600_350820,
+        D_09000800_350A20, D_09000A00_350C20, D_09000C00_350E20, D_09000E00_351020,
+        D_09001000_351220, D_09001200_351420, D_09001400_351620, D_09001600_351820,
+        D_09001800_351A20, D_09001A00_351C20, D_09001C00_351E20, D_09001C10_351E30,
+        D_09001C30_351E50, D_09001C40_351E60, D_09001C80_351EA0, D_09001CC0_351EE0,
+        D_09001D00_351F20, D_09001D40_351F60, D_09001DE0_352000, D_09001E50_352070,
+        D_09001E90_3520B0, D_09001ED0_3520F0, D_09001F10_352130, D_09001F50_352170,
+        D_09001F90_3521B0, D_09001FD0_3521F0, D_09002010_352230, D_09002050_352270,
+        D_09002090_3522B0, D_090020D0_3522F0, D_09002110_352330, D_09002150_352370,
+        D_09002160_352380, D_09002170_352390, D_09002180_3523A0, D_09002190_3523B0,
+        D_090021A8_3523C8, D_090021C0_3523E0, D_090021E0_352400, D_09002200_352420,
+    };
+    s32 i;
+
+    for (i = 0; i < ARRAY_COUNT(paths); i++) {
+        GameEngine_GetDataExact(paths[i]);
+    }
+}
+#endif
+
 
 const char* D_E003CCA0[] = {
     D_09001E50_352070, D_09001E90_3520B0, D_09001ED0_3520F0, D_09001F10_352130,

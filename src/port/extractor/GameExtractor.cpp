@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <utility>
 
 #include "ship/Context.h"
 #include "spdlog/spdlog.h"
@@ -308,7 +309,10 @@ bool GameExtractor::GenerateOTRTo(
     sLastError.clear();
     sPhase = 1;
     delete Companion::Instance;
-    Companion::Instance = new Companion(this->mGameData, ArchiveType::O2R, false, assetsPath, gamePath);
+    // Move the ROM buffer into Torch instead of copying it; the A30 is tight on
+    // memory while the O2R is being built.
+    Companion::Instance =
+        new Companion(std::move(this->mGameData), ArchiveType::O2R, false, assetsPath, gamePath);
     Companion::Instance->SetPhaseCallback([&assetCount](int phase) {
         if (phase == 2) {
             assetCount++;

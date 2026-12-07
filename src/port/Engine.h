@@ -18,6 +18,9 @@ uint16_t ResourceGetTexHeightByName(const char* name);
 uint8_t GameEngine_OTRSigCheck(const char* data);
 // Vanilla bytes regardless of alt assets; for data the CPU reads or copies.
 void* GameEngine_GetDataExact(const char* name);
+// Existence probe: true when GetDataExact() would find a resource. Unlike
+// GetDataExact() it never decompresses or copies anything.
+int GameEngine_HasDataExact(const char* name);
 size_t GameEngine_GetSizeExact(const char* name);
 uint16_t GameEngine_GetTexWidthExact(const char* name);
 uint16_t GameEngine_GetTexHeightExact(const char* name);

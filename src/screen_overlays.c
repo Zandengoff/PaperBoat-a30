@@ -173,6 +173,13 @@ static void appendGfx_overlay_screen_fill(void) {
     s32 frameLeft, frameRight;
 
     get_cam_frame_x(gCurrentCameraID, &frameLeft, &frameRight);
+#if defined(MIYOO_A30)
+    // The A30 panel shows the complete 320-pixel framebuffer. Screen-wide fills
+    // must cover the 12-pixel N64 overscan bars as well; otherwise the bars stay
+    // unfaded and read as vertical edges on both sides during screen fades.
+    frameLeft = 0;
+    frameRight = SCREEN_WIDTH;
+#endif
 
     gDPPipeSync(gMainGfxPos++);
     gDPSetDepthSource(gMainGfxPos++, G_ZS_PRIM);
@@ -245,6 +252,12 @@ void _render_transition_stencil(u8 stencilType, f32 progress, ScreenOverlay* ove
             gDPSetCombineMode(gMainGfxPos++, G_CC_PRIMITIVE, G_CC_PRIMITIVE);
             gDPSetPrimColor(gMainGfxPos++, 0, 0, colR, colG, colB, progress);
             get_cam_frame_x(gCurrentCameraID, &frameLeft, &frameRight);
+#if defined(MIYOO_A30)
+            // Full-framebuffer fade on the A30: the overscan bars are visible on
+            // the panel, so fading only the camera frame leaves unfaded edges.
+            frameLeft = 0;
+            frameRight = SCREEN_WIDTH;
+#endif
             gDPSetScissor(gMainGfxPos++, G_SC_NON_INTERLACE, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
             gDPFillWideRectangle(gMainGfxPos++, frameLeft, 0, frameRight, SCREEN_HEIGHT);
             gDPSetColorDither(gMainGfxPos++, G_CD_DISABLE);

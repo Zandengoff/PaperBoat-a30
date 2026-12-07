@@ -17,11 +17,38 @@ extern "C" {
 extern Camera gCameras[4];
 extern GameStatus* gGameStatusPtr;
 extern Gfx* gMainGfxPos;
+extern s32 gCurrentCameraID;
+// curtains.c: the theater frame is drawn while gCurtainScale < 1.9.
+extern f32 gCurtainScale;
 void set_cam_viewport(s16 id, s16 x, s16 y, s16 width, s16 height);
 void hud_element_set_render_pos(s32 id, s32 x, s32 y);
 void hud_element_set_transform_scale(s32 id, f32 x, f32 y, f32 z);
 void hud_element_draw_complex_hud_next(s32 hid);
 }
+
+#if defined(MIYOO_A30)
+// A30 present pass: is the game currently drawing the standard 296x200 field /
+// battle camera viewport at (12,20)? Those are the frames whose N64 overscan
+// margin is cleared to black; the present zooms them slightly so the left and
+// right black bars disappear. Screens with their own framing (logos, title,
+// file select, special cameras) keep the full frame.
+extern "C" int GameEngine_A30StandardViewport(void) {
+    // The theater frame is part of the picture on the logos/title/story screens
+    // and during the attract-mode demo videos. Zooming the present there made
+    // the frame visibly scale as each video switched viewports, so leave the
+    // whole frame alone while render_curtains() is drawing it.
+    if (gCurtainScale < 1.9f) {
+        return 0;
+    }
+    if (gCurrentCameraID < 0 || gCurrentCameraID >= 4) {
+        return 0;
+    }
+    const Camera* cam = &gCameras[gCurrentCameraID];
+    return cam->viewportStartX == SCREEN_INSET_X && cam->viewportStartY == SCREEN_INSET_Y &&
+           cam->viewportW == SCREEN_WIDTH - 2 * SCREEN_INSET_X &&
+           cam->viewportH == SCREEN_HEIGHT - 2 * SCREEN_INSET_Y;
+}
+#endif
 
 static s32 cam_abs(s32 v) {
     return v < 0 ? -v : v;

@@ -139,6 +139,18 @@ endif()
 include(FetchContent)
 
 ################################################################################
+# Miyoo A30 (ARMv7) dependencies
+#
+# The platform file provides SDL2/GLESv2/EGL imported targets and the
+# libzip/nlohmann_json/tinyxml2/spdlog/yaml-cpp/bzip2 targets that
+# libultraship and torch look up while they are being configured.  It must
+# run before add_subdirectory(external/libultraship).
+################################################################################
+if(MIYOO_A30)
+    include(cmake/miyooa30-deps.cmake)
+endif()
+
+################################################################################
 # libultraship dependencies the platform files don't cover
 #
 # libultraship has no cmake/dependencies/emscripten.cmake, so its
@@ -369,7 +381,8 @@ if (NOT MSVC)
         $<$<COMPILE_LANGUAGE:C>:-Wno-implicit-function-declaration>
         $<$<COMPILE_LANGUAGE:C>:-Wno-int-conversion>
         $<$<COMPILE_LANGUAGE:C>:-Wno-initializer-overrides>
-        $<$<C_COMPILER_ID:GNU>:-Wreturn-mismatch>
+        # GCC < 14 (the Miyoo A30 cross toolchain is 8.3) has no such warning.
+        $<$<AND:$<C_COMPILER_ID:GNU>,$<NOT:$<BOOL:${MIYOO_A30}>>>:-Wreturn-mismatch>
     )
 endif()
 
@@ -477,6 +490,16 @@ add_custom_target(GeneratePortO2R DEPENDS "${PAPERBOAT_PORT_O2R}")
 add_dependencies(${PROJECT_NAME} GeneratePortO2R)
 
 target_link_libraries(${PROJECT_NAME} PRIVATE libultraship torch yaml-cpp)
+
+if(MIYOO_A30)
+    # Emit a linker map next to the executable. The host build step turns it into
+    # state_ranges.bin (the list of memory ranges that hold game state), which the
+    # save-state code loads at startup. See port/miyooa30/gen_state_ranges.py.
+    target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-Map=${CMAKE_BINARY_DIR}/paperboat.map")
+    # src/port/A30MenuIcon.cpp reads the ROM logo out of pm64.o2r for the
+    # spruceOS menu artwork.
+    target_link_libraries(${PROJECT_NAME} PRIVATE libzip::zip ZLIB::ZLIB)
+endif()
 
 if(ANDROID)
     # libzip comes from libultraship's android.cmake, so its headers are in the
@@ -674,7 +697,9 @@ elseif(ANDROID OR EMSCRIPTEN)
 
 elseif(UNIX)
     # Linux-specific settings
-    find_package(OpenGL REQUIRED)
+    if(NOT MIYOO_A30)
+        find_package(OpenGL REQUIRED)
+    endif()
 
     # CPU-specific optimizations
     if(NOT DEFINED CPU_OPTION)
