@@ -71,8 +71,8 @@ Extract the zip into `/mnt/SDCARD/Roms/A30PORTS/` so it looks like:
 
 ```
 A30PORTS/
-  Paper Mario.sh
-  Paper Mario/
+  Paper Boat.sh
+  Paper Boat/
     paperboat
     paperboat.o2r
     state_ranges.bin

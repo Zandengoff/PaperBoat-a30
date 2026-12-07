@@ -2,18 +2,18 @@
 """Package an A30 build into a release zip.
 
 The archive uses the A30PORTS layout: the launcher sits next to a game folder
-of the same name.  For this build that is ``Paper Mario.sh`` plus a
-``Paper Mario`` folder containing the stripped binary, the save-state range
+of the same name.  For this build that is ``Paper Boat.sh`` plus a
+``Paper Boat`` folder containing the stripped binary, the save-state range
 table, the port's o2r and the ROM version map.
 
 The ROM itself is never packaged.
 
 Contents:
-    Paper Mario.sh
-    Paper Mario/paperboat
-    Paper Mario/state_ranges.bin
-    Paper Mario/paperboat.o2r
-    Paper Mario/config.yml
+    Paper Boat.sh
+    Paper Boat/paperboat
+    Paper Boat/state_ranges.bin
+    Paper Boat/paperboat.o2r
+    Paper Boat/config.yml
     BUILD.txt
 
 Usage: package.py <builddir> <out.zip> [launcher]
@@ -24,8 +24,8 @@ import sys
 import time
 import zipfile
 
-GAME_DIR = "Paper Mario"
-LAUNCHER_NAME = "Paper Mario.sh"
+GAME_DIR = "Paper Boat"
+LAUNCHER_NAME = "Paper Boat.sh"
 
 
 def main():
@@ -63,7 +63,7 @@ def main():
             z.write(path, name)
         z.writestr(
             "BUILD.txt",
-            f"Paper Mario A30 build\nbinary md5 {md5}\nbinary size {size}\n"
+            f"Paper Boat A30 build\nbinary md5 {md5}\nbinary size {size}\n"
             f"packed {time.strftime('%Y-%m-%d %H:%M')}\n",
         )
     print(f"packaged {out} ({os.path.getsize(out)} bytes, binary md5 {md5})")
