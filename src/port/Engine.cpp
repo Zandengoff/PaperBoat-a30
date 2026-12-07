@@ -221,6 +221,17 @@ GameEngine::GameEngine() {
     this->context->InitConfiguration();
     this->context->InitConsoleVariables();
 
+#if defined(MIYOO_A30)
+    // A30 graphics defaults. RegisterInteger only creates a CVar when the
+    // config file did not supply one, so an explicit value always wins.
+    CVarRegisterInteger("gEnhancements.Graphics.DisableMipmaps", 1);
+    CVarRegisterInteger("gEnhancements.Mods.AutoMipmaps", 0);
+    CVarRegisterInteger(CVAR_TEXTURE_FILTER, (int32_t) Fast::FILTER_NONE);
+    CVarRegisterInteger(CVAR_2D_TEXTURE_FILTER, 1);
+    CVarRegisterInteger(CVAR_DIALOGUE_TEXT_FILTER, 1);
+    CVarRegisterInteger(CVAR_MSAA_VALUE, 0);
+#endif
+
     this->context->InitControlDeck(std::make_shared<LUS::ControlDeck>());
 #if defined(MIYOO_A30)
     // Paper Mario's controller layout (see port/A30Controls.cpp), applied to the

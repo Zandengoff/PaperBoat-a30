@@ -64,6 +64,20 @@ and `*.zip` are git-ignored.
 Useful overrides: `A30_IMAGE`, `A30_BUILD_DIR`, `A30_JOBS`, `A30_ZIP`.
 `--configure-only` stops after the CMake configure step.
 
+### A30 graphics defaults
+
+At startup the port registers these as fallback CVars. A value present in
+`paperboat.cfg.json` always wins, so existing settings are not overwritten.
+
+| CVar | Default | Why |
+| --- | --- | --- |
+| `gEnhancements.Graphics.DisableMipmaps` | `1` | N64 textures do not need generated mip chains |
+| `gEnhancements.Mods.AutoMipmaps` | `0` | Only useful for HD packs; avoids extra work |
+| `gSettings.TextureFilter` | `2` (None) | Nearest filtering is cheaper and authentic |
+| `gSettings.2DTextureFilter` | `1` (Sharp) | Keeps sprites crisp |
+| `gSettings.DialogueTextFilter` | `1` (Sharp) | Better text on the 480×640 panel |
+| `gSettings.MSAAValue` | `0` | The Mali-400 is GLES2-only; MSAA is a no-op |
+
 ## 4. Install
 
 Extract the zip into `/mnt/SDCARD/Roms/A30PORTS/` so it looks like:
