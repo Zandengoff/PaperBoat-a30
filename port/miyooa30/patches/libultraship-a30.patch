@@ -271,7 +271,7 @@ index 32013eba81810d98c8d3f925608a85112fb95e90..22f25613f805bdc63b1395225d9f7b07
  
  #ifdef __APPLE__
 diff --git a/src/fast/Fast3dWindow.cpp b/src/fast/Fast3dWindow.cpp
-index 80d64f25b4c38c3dfcaf9b32ab00df2c93a1585c..1f2b6f9a8105c25cc24fe4ee98c1f9254bfc4c05 100644
+index 80d64f25b4c38c3dfcaf9b32ab00df2c93a1585c..3d56631dc4c162443aa98f0e41a8cb007635608c 100644
 --- a/src/fast/Fast3dWindow.cpp
 +++ b/src/fast/Fast3dWindow.cpp
 @@ -2,6 +2,13 @@
@@ -293,9 +293,9 @@ index 80d64f25b4c38c3dfcaf9b32ab00df2c93a1585c..1f2b6f9a8105c25cc24fe4ee98c1f925
  
  bool Fast3dWindow::KeyDown(int32_t scancode) {
 +#if defined(MIYOO_A30)
-+    // HOME opens/closes the in-game menu (RESUME / SAVE STATE / LOAD STATE /
-+    // CONTROLS / EXIT GAME). While it is open it swallows every pad key so the
-+    // game never sees menu navigation.
++    // HOME opens/closes the in-game menu (RESUME / CONTROLS / EXIT GAME).
++    // While it is open it swallows every pad key so the game never sees menu
++    // navigation.
 +    if (GameEngine_A30MenuHandleKey(scancode) != 0) {
 +        return true;
 +    }
