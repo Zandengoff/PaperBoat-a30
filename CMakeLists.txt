@@ -492,10 +492,6 @@ add_dependencies(${PROJECT_NAME} GeneratePortO2R)
 target_link_libraries(${PROJECT_NAME} PRIVATE libultraship torch yaml-cpp)
 
 if(MIYOO_A30)
-    # Emit a linker map next to the executable. The host build step turns it into
-    # state_ranges.bin (the list of memory ranges that hold game state), which the
-    # save-state code loads at startup. See port/miyooa30/gen_state_ranges.py.
-    target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-Map=${CMAKE_BINARY_DIR}/paperboat.map")
     # src/port/A30MenuIcon.cpp reads the ROM logo out of pm64.o2r for the
     # spruceOS menu artwork.
     target_link_libraries(${PROJECT_NAME} PRIVATE libzip::zip ZLIB::ZLIB)

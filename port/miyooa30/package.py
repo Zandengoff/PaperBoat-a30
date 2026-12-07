@@ -3,15 +3,14 @@
 
 The archive uses the A30PORTS layout: the launcher sits next to a game folder
 of the same name.  For this build that is ``Paper Boat.sh`` plus a
-``Paper Boat`` folder containing the stripped binary, the save-state range
-table, the port's o2r and the ROM version map.
+``Paper Boat`` folder containing the stripped binary, the port's o2r and the
+ROM version map.
 
 The ROM itself is never packaged.
 
 Contents:
     Paper Boat.sh
     Paper Boat/paperboat
-    Paper Boat/state_ranges.bin
     Paper Boat/paperboat.o2r
     Paper Boat/config.yml
     BUILD.txt
@@ -42,7 +41,6 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     entries = [
         (f"{GAME_DIR}/paperboat", binary),
-        (f"{GAME_DIR}/state_ranges.bin", os.path.join(build, "state_ranges.bin")),
         (f"{GAME_DIR}/paperboat.o2r", os.path.join(build, "paperboat.o2r")),
         # Accept both the standard US dump and the alternate dump used by the
         # handheld test unit (same build, different header bytes).

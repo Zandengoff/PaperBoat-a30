@@ -8,8 +8,6 @@
 #include <string.h>
 #include "port/patches/Patches.h"
 
-extern "C" void* asset_arena_alloc(size_t size);
-
 #include "MapTextureMeta.inc.c"
 
 extern "C" {
@@ -153,9 +151,7 @@ IMG_PTR port_tex_named_level(IMG_PTR raster, const char* suffix) {
     entry->base = base;
     entry->suffix = suffix;
     entry->hash = hash;
-    // The path is stored in game structures and compared by pointer later, so it
-    // must live in game-owned (save-state) memory rather than the host heap.
-    entry->path = (char*) asset_arena_alloc(len);
+    entry->path = (char*) malloc(len);
     snprintf(entry->path, len, "%s%s", base, suffix);
     named_level_index_insert(sNamedLevelCount);
     sNamedLevelCount++;
@@ -256,19 +252,7 @@ static void port_load_one_texture(const char* archive, const MapTexMeta* meta, s
     // (make_texture_gfx's plain path); Fast3D keeps a slot's banks contiguous itself.
     handle->combinedPalette = NULL;
 
-    // Game-owned: the pointer is stored in the texture handle (save-state memory).
-    handle->gfx = (Gfx*) asset_arena_alloc(MAX_TEXTURE_GFX_CMDS * sizeof(Gfx));
-    if (handle->gfx == NULL) {
-        // The arena is exhausted. Keep the game running rather than writing
-        // display-list commands through a null pointer; this texture simply
-        // will not be part of the save-state image.
-        static int sLoggedHeapFallback = 0;
-        if (!sLoggedHeapFallback) {
-            sLoggedHeapFallback = 1;
-            GameEngine_LogInfo("[maptex] asset arena exhausted; using heap for texture gfx");
-        }
-        handle->gfx = (Gfx*) malloc(MAX_TEXTURE_GFX_CMDS * sizeof(Gfx));
-    }
+    handle->gfx = (Gfx*) malloc(MAX_TEXTURE_GFX_CMDS * sizeof(Gfx));
     gfxCursor = handle->gfx;
     memcpy(&handle->header, &header, sizeof(header));
 

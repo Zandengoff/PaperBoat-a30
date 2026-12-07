@@ -140,14 +140,6 @@ s32 _show_message(Evt* script, s32 isInitialCall, s32 mode) {
     }
 
     speakerNpc = script->varTablePtr[12].p;
-
-    // A save state can capture this function mid-conversation. If the restored
-    // printer or speaker is missing (state saved between messages, or the
-    // speaker was freed), end this message instead of dereferencing null.
-    if (gCurrentPrintContext == nullptr || speakerNpc == nullptr) {
-        return true;
-    }
-
     if (speakerNpc != (Npc*) NPC_PLAYER) {
         get_screen_coords(gCurrentCameraID, speakerNpc->pos.x, speakerNpc->pos.y + speakerNpc->collisionHeight, speakerNpc->pos.z, &screenX, &screenY, &screenZ);
         animID = script->varTable[13];

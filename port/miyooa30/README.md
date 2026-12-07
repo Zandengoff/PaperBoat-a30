@@ -15,7 +15,6 @@ The port keeps the desktop build untouched: everything is behind `MIYOO_A30`
 | `a30-shims.c` | `getentropy()` on `/dev/urandom` for glibc 2.23 |
 | `a30-glshims.c` | ES3→ES2 entry points and `logf`/`powf` wrappers for the Mali-400 driver |
 | `include/` | Vendored Khronos EGL/GLES2/GLES3/KHR headers |
-| `gen_state_ranges.py` | Turns the linker map into `state_ranges.bin` for save states |
 | `patches/` | libultraship and Torch changes (applied to the pinned submodules) |
 | `apply-patches.sh` | Initialises submodules and applies those patches |
 | `build.sh` | Configures, builds, strips and packages inside the toolchain image |
@@ -58,9 +57,9 @@ port/miyooa30/apply-patches.sh
 port/miyooa30/build.sh
 ```
 
-The script configures `build/a30`, builds the `paperboat` target, generates
-`state_ranges.bin`, strips the binary and writes `PaperBoat-A30.zip` in the
-repository root. Both `build/` and `*.zip` are git-ignored.
+The script configures `build/a30`, builds the `paperboat` target, strips the
+binary and writes `PaperBoat-A30.zip` in the repository root. Both `build/`
+and `*.zip` are git-ignored.
 
 Useful overrides: `A30_IMAGE`, `A30_BUILD_DIR`, `A30_JOBS`, `A30_ZIP`.
 `--configure-only` stops after the CMake configure step.
@@ -75,7 +74,6 @@ A30PORTS/
   Paper Boat/
     paperboat
     paperboat.o2r
-    state_ranges.bin
     config.yml
     baserom.us.z64     # supplied by you
 ```
@@ -86,13 +84,6 @@ Launch it from **Games → Ports**. The first run extracts the ROM to
 `config.yml` accepts both the standard US dump and the alternate US dump used
 by the port's test unit (see `rom-config.yml`). Delete `paperboat.o2r` if you
 want to re-extract.
-
-## Save states
-
-`state_ranges.bin` is generated from the linker map at build time. If it is
-missing at runtime the game still runs, but the A30 save-state feature is
-disabled with a warning in the log. It is tied to the exact binary (`build
-hash` field), so regenerate it whenever the binary changes.
 
 ## Known limitation
 

@@ -40,8 +40,6 @@ build/
 !tools/build
 
 # Miyoo A30 build outputs
-paperboat.map
-state_ranges.bin
 *.stripped
 port/miyooa30/ubuntu24/
 /include/map

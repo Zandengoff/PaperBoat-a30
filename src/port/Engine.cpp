@@ -13,18 +13,11 @@
 #include "port/os/OS.h"
 #include "port/DevTools/ThreadWatchdog.h"
 #include "port/TextureCache.h"
-#include "port/SaveState.h"
 #include "port/A30Controls.h"
 #if defined(MIYOO_A30)
 #include "port/A30BootScreen.h"
 #endif
 
-// Game globals/types needed by the cross-session warp (common.h is too
-// macro-heavy to include in this C++ translation unit).
-extern "C" {
-extern GameStatus* gGameStatusPtr;
-extern PlayerStatus gPlayerStatus;
-}
 #include "src/Companion.h"
 #include "ui/PaperboatGui.hpp"
 #include "ui/PaperboatModMenuWindow.h"
@@ -256,15 +249,6 @@ GameEngine::GameEngine() {
     this->context->InitFileDropMgr();
 
     PaperboatGui::SetupMenu();
-#if defined(MIYOO_A30)
-    // Load the save-state range table (state_ranges.bin, generated from the
-    // linker map). Missing file just disables save-state support.
-    if (PaperboatSaveState::Init()) {
-        SPDLOG_INFO("[a30] save states ready");
-    } else {
-        SPDLOG_WARN("[a30] save states unavailable: {}", PaperboatSaveState::LastError());
-    }
-#endif
 
 #if defined(MIYOO_A30)
     // A30: never start with the Port Menu covering the game. A stale
@@ -1409,14 +1393,6 @@ extern "C" void GameEngine_ClearPostPasses(void) {
 }
 
 // Raw bytes for CPU-side consumers.
-#if defined(MIYOO_A30)
-extern "C" void* asset_arena_alloc(size_t size);
-
-// Assets are copied once into the game-owned arena (see src/asset_arena.c) so
-// that pointers the game stores survive a save state across processes.
-static std::unordered_map<std::string, void*> sAssetArenaCache;
-#endif
-
 extern "C" void* GameEngine_GetDataExact(const char* name) {
     if (name == nullptr) {
         return nullptr;
@@ -1425,25 +1401,9 @@ extern "C" void* GameEngine_GetDataExact(const char* name) {
     if (GameEngine_OTRSigCheck(name)) {
         path = path.substr(7);
     }
-#if defined(MIYOO_A30)
-    if (auto it = sAssetArenaCache.find(path); it != sAssetArenaCache.end()) {
-        return it->second;
-    }
-#endif
     auto resourceMgr = Ship::Context::GetRawInstance()->GetResourceManager();
     auto res = resourceMgr->LoadResource(path, /*loadExact=*/true);
-    void* raw = res != nullptr ? resourceMgr->GetResourceRawPointer(res) : nullptr;
-#if defined(MIYOO_A30)
-    if (raw != nullptr && res->GetPointerSize() > 0) {
-        const size_t size = res->GetPointerSize();
-        if (void* copy = asset_arena_alloc(size)) {
-            memcpy(copy, raw, size);
-            sAssetArenaCache.emplace(path, copy);
-            return copy;
-        }
-    }
-#endif
-    return raw;
+    return res != nullptr ? resourceMgr->GetResourceRawPointer(res) : nullptr;
 }
 
 // Existence counterpart of GameEngine_GetDataExact. Callers that only need to
@@ -1518,89 +1478,6 @@ extern "C" uint8_t GameEngine_OTRSigCheck(const char* data) {
 }
 
 // C-callable wrapper for processing graphics commands
-#if defined(MIYOO_A30)
-// Called right after a save state has been restored into game memory. The CPU
-// side of every texture/palette just changed underneath the GPU caches, so drop
-// them and force the renderer to re-derive all per-frame state; without this the
-// frame after a load draws with stale textures and corrupted palette data.
-// Saving in the middle of a dialogue/event script captures a message printer
-// (gCurrentPrintContext) and script state that is only valid for that in-flight
-// conversation; restoring it resumes with a half-built printer and faults in
-// _show_message. Refuse to save while a message is open.
-extern "C" {
-extern void* gCurrentPrintContext;
-}
-
-extern "C" int GameEngine_A30CanSaveState(void) {
-    return gCurrentPrintContext == nullptr ? 1 : 0;
-}
-
-// Logical information stored alongside a state (used to tell whether the state
-// was written by this process: save states are same-session only).
-extern "C" int GameEngine_A30GetLogical(PaperboatSaveState::LogicalState* out) {
-    if (out == nullptr || gGameStatusPtr == nullptr) {
-        return 0;
-    }
-    out->sessionId = PaperboatSaveState::SessionId();
-    out->area = gGameStatusPtr->areaID;
-    out->map = gGameStatusPtr->mapID;
-    out->entry = gGameStatusPtr->entryID;
-    out->x = gPlayerStatus.pos.x;
-    out->y = gPlayerStatus.pos.y;
-    out->z = gPlayerStatus.pos.z;
-    out->yaw = gGameStatusPtr->playerYaw;
-    out->isWorld = (gGameStatusPtr->context == CONTEXT_WORLD) ? 1 : 0;
-    return 1;
-}
-
-// Park the decomp audio thread while a state is copied in or out: the mixer reads
-// the game audio heap, so it must not run on half-restored memory.
-extern "C" void GameEngine_A30StateLock(void) {
-    port_auBgmLock();
-}
-
-extern "C" void GameEngine_A30StateUnlock(void) {
-    port_auBgmUnlock();
-}
-
-extern "C" void GameEngine_A30MsgMode(uint32_t* out) {
-    auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(Ship::Context::GetRawInstance()->GetWindow());
-    auto interp = wnd != nullptr ? wnd->GetInterpreterWeak().lock() : nullptr;
-    if (out == nullptr || interp == nullptr || interp->mRdp == nullptr) {
-        return;
-    }
-    out[0] = (uint32_t)interp->mRdp->other_mode_l;
-    out[1] = (uint32_t)interp->mRdp->other_mode_h;
-    out[2] = (uint32_t)interp->mRdp->combine_mode;
-}
-
-extern "C" void GameEngine_A30OnStateLoaded(void) {
-    auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(Ship::Context::GetRawInstance()->GetWindow());
-    if (wnd == nullptr) {
-        return;
-    }
-    auto interp = wnd->GetInterpreterWeak().lock();
-    if (interp == nullptr) {
-        return;
-    }
-    interp->TextureCacheClear();
-    if (interp->mRdp != nullptr) {
-        interp->mRdp->textures_changed[0] = true;
-        interp->mRdp->textures_changed[1] = true;
-        interp->mRdp->palette_texture_dirty = true;
-        interp->mRdp->viewport_or_scissor_changed = true;
-    }
-    interp->mRenderingState = {};
-    gA30EmptyDl[0].words.w0 = 0xDF000000u; // G_ENDDL
-    gA30EmptyDl[0].words.w1 = 0;
-    // Every display list already queued was built before the state was saved and
-    // contains pointers from that process (texture paths, vertex arrays). Drop
-    // the whole spool plus a margin; the game rebuilds fresh lists each frame.
-    gA30SkipCommands = (int)nuGfxTaskSpool + 4;
-    SPDLOG_INFO("[a30] renderer state reset after state load");
-}
-#endif
-
 extern "C" void GameEngine_ProcessGfxCommands(Gfx* commands) {
     GameEngine::ProcessGfxCommands(commands);
 }

@@ -3,8 +3,8 @@
 # PaperBoat -> Miyoo A30 cross build.
 #
 # Configures (unless --configure-only is given, or CMakeCache.txt exists) and
-# builds PaperBoat inside the a30-toolchain image, then generates the
-# save-state range table, strips the binary and packages a release zip.
+# builds PaperBoat inside the a30-toolchain image, then strips the binary and
+# packages a release zip.
 #
 # Requirements:
 #   * Docker
@@ -85,10 +85,6 @@ docker run --rm \
     ' bash "${cmake_flags[@]}"
 
 [[ "${CONFIGURE_ONLY}" == "1" ]] && exit 0
-
-# Condense the linker map into the save-state range table (game .data/.bss
-# ranges). Ships next to the executable; the port reads it at startup.
-python3 "${HERE}/gen_state_ranges.py" "${BUILD_DIR}/paperboat.map" "${BUILD_DIR}/state_ranges.bin"
 
 # Strip and package into the project directory (the zip itself is ignored by
 # git).  paperboat.o2r is produced by the CMake build.

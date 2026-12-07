@@ -1,12 +1,10 @@
 #if defined(MIYOO_A30)
 
 #include "A30Menu.h"
-#include "SaveState.h"
 #include "A30Font.h"
 #include "A30Controls.h"
 
 #include <imgui.h>
-#include <spdlog/spdlog.h>
 
 #include <libultraship/libultra/controller.h>
 
@@ -24,30 +22,17 @@
 #include <cstdio>
 #include <cstring>
 
-extern "C" void GameEngine_A30OnStateLoaded(void);
-extern "C" int GameEngine_A30CanSaveState(void);
-extern "C" int GameEngine_A30GetLogical(PaperboatSaveState::LogicalState* out);
-extern "C" void GameEngine_A30WarpTo(const PaperboatSaveState::LogicalState* in);
-
 namespace A30Menu {
 namespace {
 
-enum Item { I_RESUME, I_SAVE, I_LOAD, I_CONTROLS, I_EXIT, I_COUNT };
-const char* const kItemName[I_COUNT] = { "RESUME", "SAVE STATE", "LOAD STATE", "CONTROLS", "EXIT GAME" };
+enum Item { I_RESUME, I_CONTROLS, I_EXIT, I_COUNT };
+const char* const kItemName[I_COUNT] = { "RESUME", "CONTROLS", "EXIT GAME" };
 
-// Save/load state are hidden: the snapshots contain live host pointers and are
-// only valid in the process that created them, so they cannot be carried across
-// a quit/relaunch. The enum values and their handlers stay for a future
-// cross-session implementation, but they are not reachable from this menu.
 constexpr Item kVisibleItems[] = { I_RESUME, I_CONTROLS, I_EXIT };
 constexpr int kVisibleCount = (int) (sizeof(kVisibleItems) / sizeof(kVisibleItems[0]));
 
-constexpr int kSlotMin = 1;
-constexpr int kSlotMax = 9;
-
 bool sOpen = false;
 int sCur = I_RESUME;
-int sSlot = kSlotMin;
 bool sConfirm = false;
 char sMsg[64] = "";
 uint32_t sMsgUntil = 0;
@@ -71,10 +56,6 @@ void say(const char* msg) {
     if (sMsgUntil == 0u) {
         sMsgUntil = 1u;
     }
-}
-
-bool slotUsed(int slot) {
-    return PaperboatSaveState::SlotExists(slot);
 }
 
 int visibleIndex(Item item) {
@@ -355,8 +336,6 @@ bool HandleKey(int scancode) {
     const bool home = scancode == Ship::LUS_KB_ESCAPE;
     const bool up = scancode == Ship::LUS_KB_ARROWKEY_UP;
     const bool down = scancode == Ship::LUS_KB_ARROWKEY_DOWN;
-    const bool left = scancode == Ship::LUS_KB_ARROWKEY_LEFT;
-    const bool right = scancode == Ship::LUS_KB_ARROWKEY_RIGHT;
     const bool ok = scancode == Ship::LUS_KB_SPACE || scancode == Ship::LUS_KB_ENTER;
     const bool back = scancode == Ship::LUS_KB_CONTROL;
 
@@ -417,19 +396,6 @@ bool HandleKey(int scancode) {
         moveSelection(1);
         return true;
     }
-    if (left || right) {
-        if (sCur == I_SAVE || sCur == I_LOAD) {
-            const int d = left ? -1 : 1;
-            sSlot += d;
-            if (sSlot < kSlotMin) {
-                sSlot = kSlotMax;
-            } else if (sSlot > kSlotMax) {
-                sSlot = kSlotMin;
-            }
-            sConfirm = false;
-        }
-        return true;
-    }
     if (!ok) {
         return true; // modal: swallow everything else
     }
@@ -442,58 +408,6 @@ bool HandleKey(int scancode) {
             sInControls = true;
             sCtrlCur = 0;
             sCtrlListening = false;
-            break;
-        case I_SAVE:
-            if (!sConfirm && slotUsed(sSlot)) {
-                sConfirm = true;
-                break;
-            }
-            {
-                PaperboatSaveState::LogicalState logical = {};
-                GameEngine_A30GetLogical(&logical);
-                if (PaperboatSaveState::Save(sSlot, logical)) {
-                    SPDLOG_INFO("[a30] saved state slot {}", sSlot);
-                    char msg[48];
-                    snprintf(msg, sizeof(msg), "SAVED SLOT %d", sSlot);
-                    say(msg);
-                    sConfirm = false;
-                    SetOpen(false);
-                } else {
-                    SPDLOG_WARN("[a30] save failed: {}", PaperboatSaveState::LastError());
-                    say(PaperboatSaveState::LastError());
-                }
-            }
-            break;
-        case I_LOAD:
-            if (!slotUsed(sSlot)) {
-                say("FREE SLOT");
-                break;
-            }
-            if (!sConfirm) {
-                sConfirm = true;
-                break;
-            }
-            {
-                PaperboatSaveState::LogicalState logical = {};
-                if (PaperboatSaveState::ReadLogical(sSlot, &logical) &&
-                    logical.sessionId != PaperboatSaveState::SessionId()) {
-                    SPDLOG_INFO("[a30] slot {} is from a previous session: not supported", sSlot);
-                    say("SAME SESSION ONLY");
-                    break;
-                }
-            }
-            if (PaperboatSaveState::Load(sSlot)) {
-                SPDLOG_INFO("[a30] loaded state slot {}", sSlot);
-                GameEngine_A30OnStateLoaded();
-                char msg[48];
-                snprintf(msg, sizeof(msg), "LOADED SLOT %d", sSlot);
-                say(msg);
-                sConfirm = false;
-                SetOpen(false);
-            } else {
-                SPDLOG_WARN("[a30] load failed: {}", PaperboatSaveState::LastError());
-                say(PaperboatSaveState::LastError());
-            }
             break;
         case I_EXIT:
             if (!sConfirm) {
