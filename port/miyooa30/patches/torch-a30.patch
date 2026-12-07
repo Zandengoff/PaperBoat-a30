@@ -1,0 +1,332 @@
+diff --git a/src/Companion.cpp b/src/Companion.cpp
+index 89dae0a2663a9fc3a1bf391b07d26a953fd8ca19..4b7204f12c004e44a3fed07b6e3dff90efc36854 100644
+--- a/src/Companion.cpp
++++ b/src/Companion.cpp
+@@ -9,6 +9,7 @@
+ #include "spdlog/spdlog.h"
+ #include "TinySHA1.hpp"
+ 
++#include <cstdio>
+ #include <regex>
+ #include <fstream>
+ #include <iostream>
+@@ -1005,7 +1006,11 @@ void Companion::ProcessExportFile() {
+             }
+         }
+ 
+-        this->gWriteMap[this->gCurrentFile][result.type].push_back(wEntry);
++        // gWriteMap is only consumed by the Code/Header exporters; keeping a
++        // copy of every Binary entry here retains the whole archive in RAM.
++        if (this->gConfig.exporterType != ExportType::Binary) {
++            this->gWriteMap[this->gCurrentFile][result.type].push_back(wEntry);
++        }
+     }
+ 
+     auto fsout = fs::path(this->gConfig.outputPath);
+@@ -1195,6 +1200,30 @@ void Companion::ProcessExportFile() {
+         this->gHashNode[RelativePathToSrcDir(this->gCurrentFile)]["extracted"]
+                        [ExportTypeToString(this->gConfig.exporterType)] = true;
+     }
++
++#if defined(MIYOO_A30)
++    // Torch keeps every parsed asset alive until the archive closes. Free the
++    // heavy geometry once its file has been written; palettes (TEXTURE) and
++    // audio tables are retained because later files resolve them by symbol.
++    if (auto it = this->gParseResults.find(this->gCurrentFile); it != this->gParseResults.end()) {
++        for (auto& result : it->second) {
++            const bool keepData = result.type == "TEXTURE" || result.type.rfind("NAUDIO", 0) == 0;
++            if (!keepData) {
++                result.data.reset();
++            }
++        }
++        long rssPages = 0;
++        if (FILE* statm = fopen("/proc/self/statm", "r")) {
++            long totalPages = 0;
++            if (fscanf(statm, "%ld %ld", &totalPages, &rssPages) != 2) {
++                rssPages = 0;
++            }
++            fclose(statm);
++        }
++        SPDLOG_INFO("[a30mem] {} results={} rss={}MB", this->gCurrentFile, it->second.size(),
++                    (rssPages * 4) / 1024);
++    }
++#endif
+ }
+ 
+ void Companion::SetSegmentInfo(const YAML::Node& segments) {
+diff --git a/src/Companion.h b/src/Companion.h
+index 20c53f3baf8aed176e5f493b423beb9ad3b502f2..2cb78bc9e2db15b5fe4824e9a708985c8ce3d99e 100644
+--- a/src/Companion.h
++++ b/src/Companion.h
+@@ -2,6 +2,7 @@
+ 
+ #include <string>
+ #include <optional>
++#include <utility>
+ #include <filesystem>
+ #include <vector>
+ #include <atomic>
+@@ -153,7 +154,8 @@ public:
+     explicit Companion(std::vector<uint8_t> rom, const ArchiveType otr, const bool debug, const bool modding = false,
+                        const std::string& srcDir = "", const std::string& destPath = "") : gCartridge(nullptr),
+                        gSourceDirectory(srcDir), gDestinationDirectory(destPath) {
+-        this->gRomData = rom;
++        // Consume the caller's buffer: a 40 MB ROM copy is significant on the A30.
++        this->gRomData = std::move(rom);
+         this->gConfig.otrMode = otr;
+         this->gConfig.debug = debug;
+         this->gConfig.modding = modding;
+diff --git a/src/archive/ZWrapper.cpp b/src/archive/ZWrapper.cpp
+index 480dafc9ed7cd048b66f5232d25ab6daf2df968e..0f2532db396ae00962f0f4201f5f2fdc2396fe5e 100644
+--- a/src/archive/ZWrapper.cpp
++++ b/src/archive/ZWrapper.cpp
+@@ -5,10 +5,164 @@
+ 
+ #include "spdlog/spdlog.h"
+ #include <Companion.h>
++
++#if defined(MIYOO_A30)
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <zlib.h>
++#else
+ #include <miniz/zip_file.hpp>
++#endif
+ 
+ namespace fs = std::filesystem;
+ 
++#if defined(MIYOO_A30)
++
++namespace {
++
++bool wr(FILE* f, const void* data, size_t size) {
++    return fwrite(data, 1, size, f) == size;
++}
++
++bool wr16(FILE* f, uint16_t v) {
++    uint8_t b[2] = { (uint8_t) (v & 0xFF), (uint8_t) (v >> 8) };
++    return wr(f, b, sizeof(b));
++}
++
++bool wr32(FILE* f, uint32_t v) {
++    uint8_t b[4] = { (uint8_t) (v & 0xFF), (uint8_t) ((v >> 8) & 0xFF), (uint8_t) ((v >> 16) & 0xFF),
++                     (uint8_t) ((v >> 24) & 0xFF) };
++    return wr(f, b, sizeof(b));
++}
++
++} // namespace
++
++ZWrapper::ZWrapper(const std::string& path) {
++    this->mPath = path;
++    this->mZip = nullptr;
++}
++
++int32_t ZWrapper::CreateArchive() {
++    this->mFile = fopen(this->mPath.c_str(), "wb");
++    if (this->mFile == nullptr) {
++        SPDLOG_ERROR("[ZWrapper] cannot create {}", this->mPath);
++        return -1;
++    }
++    this->mOffset = 0;
++    this->mEntries.clear();
++    SPDLOG_INFO("Streaming ZIP (O2R) archive: {}", this->mPath.c_str());
++    return 0;
++}
++
++bool ZWrapper::AddFile(const std::string& path, std::vector<char> data) {
++    if (this->mFile == nullptr) {
++        return false;
++    }
++
++    if (Companion::Instance != nullptr && Companion::Instance->IsDebug()) {
++        SPDLOG_INFO("Creating debug file: debug/{}", path);
++        std::string dpath = "debug/" + path;
++        if (!fs::exists(fs::path(dpath).parent_path())) {
++            fs::create_directories(fs::path(dpath).parent_path());
++        }
++        std::ofstream stream(dpath, std::ios::binary);
++        stream.write(data.data(), (std::streamsize) data.size());
++        stream.close();
++    }
++
++    const uint32_t offset = this->mOffset;
++    const uint16_t nameLen = (uint16_t) path.size();
++    const uint32_t uncompressedSize = (uint32_t) data.size();
++    uLong crc = crc32(0L, Z_NULL, 0);
++    crc = crc32(crc, (const Bytef*) data.data(), (uInt) data.size());
++
++    // Local file header with a trailing data descriptor (flag bit 3), so the
++    // entry can be written without seeking back over the streamed data.
++    bool ok = wr32(this->mFile, 0x04034b50u) && wr16(this->mFile, 20) && wr16(this->mFile, 0x0008) &&
++              wr16(this->mFile, 8) && wr16(this->mFile, 0) && wr16(this->mFile, 0) && wr32(this->mFile, 0) &&
++              wr32(this->mFile, 0) && wr32(this->mFile, 0) && wr16(this->mFile, nameLen) &&
++              wr16(this->mFile, 0) && wr(this->mFile, path.data(), path.size());
++    this->mOffset += 30u + nameLen;
++
++    uint32_t compressedSize = 0;
++    if (ok) {
++        z_stream zs {};
++        if (deflateInit2(&zs, 6, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
++            ok = false;
++        } else {
++            zs.next_in = (Bytef*) data.data();
++            zs.avail_in = (uInt) data.size();
++            uint8_t buffer[32768];
++            int ret = Z_OK;
++            do {
++                zs.next_out = buffer;
++                zs.avail_out = sizeof(buffer);
++                ret = deflate(&zs, Z_FINISH);
++                const size_t have = sizeof(buffer) - zs.avail_out;
++                if (have != 0) {
++                    if (!wr(this->mFile, buffer, have)) {
++                        ok = false;
++                        break;
++                    }
++                    compressedSize += (uint32_t) have;
++                }
++            } while (ret == Z_OK);
++            deflateEnd(&zs);
++            if (ret != Z_STREAM_END) {
++                ok = false;
++            }
++        }
++    }
++
++    if (ok) {
++        ok = wr32(this->mFile, 0x08074b50u) && wr32(this->mFile, (uint32_t) crc) &&
++             wr32(this->mFile, compressedSize) && wr32(this->mFile, uncompressedSize);
++    }
++    if (!ok) {
++        SPDLOG_ERROR("[ZWrapper] Failed to stream '{}' ({} bytes)", path, uncompressedSize);
++        return false;
++    }
++    this->mOffset += compressedSize + 16u;
++
++    this->mEntries.push_back({ path, (uint32_t) crc, compressedSize, uncompressedSize, offset });
++    return true;
++}
++
++int32_t ZWrapper::Close(void) {
++    if (this->mFile == nullptr) {
++        return -1;
++    }
++
++    const uint32_t centralOffset = this->mOffset;
++    bool ok = true;
++    for (const auto& entry : this->mEntries) {
++        const uint16_t nameLen = (uint16_t) entry.name.size();
++        ok = ok && wr32(this->mFile, 0x02014b50u) && wr16(this->mFile, 20) && wr16(this->mFile, 20) &&
++             wr16(this->mFile, 0x0008) && wr16(this->mFile, 8) && wr16(this->mFile, 0) &&
++             wr16(this->mFile, 0) && wr32(this->mFile, entry.crc) && wr32(this->mFile, entry.compressedSize) &&
++             wr32(this->mFile, entry.uncompressedSize) && wr16(this->mFile, nameLen) &&
++             wr16(this->mFile, 0) && wr16(this->mFile, 0) && wr16(this->mFile, 0) && wr16(this->mFile, 0) &&
++             wr32(this->mFile, 0) && wr32(this->mFile, entry.offset) &&
++             wr(this->mFile, entry.name.data(), entry.name.size());
++        this->mOffset += 46u + nameLen;
++    }
++
++    const uint32_t centralSize = this->mOffset - centralOffset;
++    ok = ok && wr32(this->mFile, 0x06054b50u) && wr16(this->mFile, 0) && wr16(this->mFile, 0) &&
++         wr16(this->mFile, (uint16_t) this->mEntries.size()) && wr16(this->mFile, (uint16_t) this->mEntries.size()) &&
++         wr32(this->mFile, centralSize) && wr32(this->mFile, centralOffset) && wr16(this->mFile, 0);
++
++    if (fclose(this->mFile) != 0) {
++        ok = false;
++    }
++    this->mFile = nullptr;
++    this->mEntries.clear();
++    return ok ? 0 : -1;
++}
++
++#else
++
+ ZWrapper::ZWrapper(const std::string& path) {
+     this->mPath = path;
+     this->mZip = new miniz_cpp::zip_file;
+@@ -48,3 +202,5 @@ int32_t ZWrapper::Close(void) {
+     this->mZip->save(this->mPath);
+     return 0;
+ }
++
++#endif
+diff --git a/src/archive/ZWrapper.h b/src/archive/ZWrapper.h
+index d1fe86773fa696aabe6a382ac40eeacfd25b7b5b..4e0390a2846cc6a6ca3106465da2cc70d991e4f5 100644
+--- a/src/archive/ZWrapper.h
++++ b/src/archive/ZWrapper.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <cstdint>
++#include <cstdio>
+ #include <vector>
+ #include <string>
+ #include "BinaryWrapper.h"
+@@ -17,4 +19,19 @@ public:
+     int32_t Close(void) override;
+ 
+     miniz_cpp::zip_file* mZip;
++
++#if defined(MIYOO_A30)
++    // The A30 builds the O2R incrementally: miniz keeps every entry in RAM and
++    // the extraction otherwise exceeds the device's memory.
++    struct Entry {
++        std::string name;
++        uint32_t crc;
++        uint32_t compressedSize;
++        uint32_t uncompressedSize;
++        uint32_t offset;
++    };
++    FILE* mFile = nullptr;
++    std::vector<Entry> mEntries;
++    uint32_t mOffset = 0;
++#endif
+ };
+diff --git a/src/n64/Cartridge.cpp b/src/n64/Cartridge.cpp
+index f165b5b602606206da4a37ebe63abdc4383555dc..477f64c0c29a9692bc45f254a3b4c4068e7c90be 100644
+--- a/src/n64/Cartridge.cpp
++++ b/src/n64/Cartridge.cpp
+@@ -4,7 +4,7 @@
+ #include <Companion.h>
+ 
+ void N64::Cartridge::Initialize() {
+-    LUS::BinaryReader reader((char*)this->gRomData.data(), this->gRomData.size());
++    LUS::BinaryReader reader((char*)this->mRomData->data(), this->mRomData->size());
+     reader.SetEndianness(Torch::Endianness::Big);
+     reader.Seek(0x10, LUS::SeekOffsetType::Start);
+ #ifdef ROM_CRC_BSWAP
+@@ -18,7 +18,7 @@ void N64::Cartridge::Initialize() {
+     reader.Seek(0x3E, LUS::SeekOffsetType::Start);
+     uint8_t country = reader.ReadUByte();
+     this->gVersion = reader.ReadUByte();
+-    this->gHash = Companion::CalculateHash(this->gRomData);
++    this->gHash = Companion::CalculateHash(*this->mRomData);
+     switch (country) {
+         case 'J':
+             this->gCountryCode = CountryCode::Japan;
+diff --git a/src/n64/Cartridge.h b/src/n64/Cartridge.h
+index 4477a5974204270405aa2f4da72b2aaaf8c42482..efa23823b8be0cca3f5db9517471eb556d2f1f28 100644
+--- a/src/n64/Cartridge.h
++++ b/src/n64/Cartridge.h
+@@ -14,8 +14,10 @@ enum class CountryCode {
+ 
+ class Cartridge {
+ public:
++    // Borrow the ROM buffer: copying it costs another 40 MB on the A30 and the
++    // cartridge only reads the header/hash during Initialize().
+     explicit Cartridge(const std::vector<uint8_t>& romData)
+-      : gRomData(romData), gCountryCode(CountryCode::Unknown), gVersion(0), gGameTitle("Unknown"), gRomCRC(0) {
++      : mRomData(&romData), gCountryCode(CountryCode::Unknown), gVersion(0), gGameTitle("Unknown"), gRomCRC(0) {
+   }
+   void Initialize();
+     const std::string& GetGameTitle();
+@@ -25,7 +27,7 @@ public:
+     std::string GetHash();
+     uint32_t GetCRC();
+ private:
+-    std::vector<uint8_t> gRomData;
++    const std::vector<uint8_t>* mRomData;
+     CountryCode gCountryCode;
+     uint8_t gVersion;
+     std::string gGameTitle;

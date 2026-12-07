@@ -41,6 +41,18 @@ You can verify you have dumped a supported copy of the game by using the compati
 
 Congratulations, you are now sailing with PaperBoat! Have fun!
 
+# Miyoo A30 Port
+
+This fork adds a Miyoo A30 (ARMv7, Mali-400, 480×640) port. The A30 build is
+kept behind `MIYOO_A30`, so desktop builds are unaffected.
+
+* Build and install: [`port/miyooa30/README.md`](port/miyooa30/README.md)
+* Technical notes and current status: [`docs/A30.md`](docs/A30.md)
+
+The port needs small changes in the `libultraship` and `torch` submodules;
+they are stored as patches in `port/miyooa30/patches/` and applied with
+`port/miyooa30/apply-patches.sh`.
+
 # Configuration
 
 ### Default keyboard configuration

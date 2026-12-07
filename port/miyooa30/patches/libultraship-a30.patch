@@ -1,0 +1,2014 @@
+diff --git a/cmake/dependencies/linux.cmake b/cmake/dependencies/linux.cmake
+index 02301f13075314a11bbc80d014332d276ea52da5..f76a672a86567b061a8a8468deca529706d064ef 100644
+--- a/cmake/dependencies/linux.cmake
++++ b/cmake/dependencies/linux.cmake
+@@ -4,7 +4,15 @@ target_link_libraries(ImGui PUBLIC SDL2::SDL2)
+ 
+ if (USE_OPENGLES)
+     target_link_libraries(ImGui PUBLIC ${OPENGL_GLESv2_LIBRARY})
+-    add_compile_definitions(IMGUI_IMPL_OPENGL_ES3)
++    if (MIYOO_A30)
++        # Mali-450 / libGLESv2.so.2 on the A30 is an ES 2.0-only driver.
++        # IMGUI_IMPL_OPENGL_ES2 makes imgui_impl_opengl3 emit GLSL ES 1.00
++        # (#version 100, attribute/varying, gl_FragColor) and avoids the ES3
++        # entry points the driver does not export.
++        add_compile_definitions(IMGUI_IMPL_OPENGL_ES2)
++    else()
++        add_compile_definitions(IMGUI_IMPL_OPENGL_ES3)
++    endif()
+ else()
+     target_link_libraries(ImGui PUBLIC ${OPENGL_opengl_LIBRARY})
+ endif()
+diff --git a/include/fast/backends/gfx_opengl.h b/include/fast/backends/gfx_opengl.h
+index 2c9b8e6f04d5ebd2e7bb9466dc01c1d589665889..97c041a58a6a3bd93ac1effb1fb03f6223f6c463 100644
+--- a/include/fast/backends/gfx_opengl.h
++++ b/include/fast/backends/gfx_opengl.h
+@@ -110,6 +110,8 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
+     void SetUseAlpha(bool useAlpha) override;
+     void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) override;
+     void Init() override;
++    void SetWindowBackend(class GfxWindowBackend* wapi) override;
++    uint32_t GetScreenFramebuffer() override;
+     void OnResize() override;
+     void StartFrame() override;
+     void EndFrame() override;
+@@ -139,6 +141,12 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
+     std::string BuildFsShader(const CCFeatures& cc_features);
+     void SetPerDrawUniforms();
+ 
++    // Resolve a Fast3D framebuffer id to the GL framebuffer to bind. On the
++    // Miyoo A30 fb 0 is the window backend's offscreen 640x480 screen FBO.
++    GLuint ResolveFBO(uint32_t fb_id) const;
++
++    class GfxWindowBackend* mWapi = nullptr;
++
+     void ForgetBoundTexture() {
+         const int unit = mLastActiveTexture >= 0 ? mLastActiveTexture : 0;
+         if (unit < SHADER_MAX_TEXTURES) {
+diff --git a/include/fast/backends/gfx_rendering_api.h b/include/fast/backends/gfx_rendering_api.h
+index 1590022e6e740aa6feb27dba60e3fe5317a8e6de..22f7f071ece40b461c75f11f44d5c7bd9e84cc9c 100644
+--- a/include/fast/backends/gfx_rendering_api.h
++++ b/include/fast/backends/gfx_rendering_api.h
+@@ -9,6 +9,7 @@
+ 
+ namespace Fast {
+ struct ShaderProgram;
++class GfxWindowBackend;
+ 
+ struct GfxClipParameters {
+     bool z_is_from_0_to_1;
+@@ -134,6 +135,16 @@ class GfxRenderingAPI {
+     virtual void SetUseAlpha(bool useAlpha) = 0;
+     virtual void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) = 0;
+     virtual void Init() = 0;
++    // Optional: give the rendering API access to the window backend so it can
++    // resolve the "screen" render target (fb 0). Only the Miyoo A30 rotation
++    // path currently uses this: fb 0 is an offscreen 640x480 FBO there.
++    virtual void SetWindowBackend(class GfxWindowBackend* wapi) {
++        (void)wapi;
++    }
++    // Framebuffer id backing Fast3D's fb 0 (0 = the default framebuffer).
++    virtual uint32_t GetScreenFramebuffer() {
++        return 0;
++    }
+     virtual void OnResize() = 0;
+     virtual void StartFrame() = 0;
+     virtual void EndFrame() = 0;
+diff --git a/include/fast/backends/gfx_sdl.h b/include/fast/backends/gfx_sdl.h
+index d5e67278ed2f9f79ea18ac0ca393817a3a8bf87a..9516eb3fb8a3b3a4ac48198391d1bfb7993dbe43 100644
+--- a/include/fast/backends/gfx_sdl.h
++++ b/include/fast/backends/gfx_sdl.h
+@@ -1,6 +1,9 @@
+ #pragma once
+ 
+ #include "gfx_window_manager_api.h"
++#if defined(MIYOO_A30)
++#include <GLES2/gl2.h>
++#endif
+ namespace Fast {
+ class GfxWindowBackendSDL2 final : public GfxWindowBackend {
+   public:
+@@ -30,6 +33,7 @@ class GfxWindowBackendSDL2 final : public GfxWindowBackend {
+     void HandleEvents() override;
+     bool IsFrameReady() override;
+     bool IsWindowVisible() override;
++    uint32_t GetScreenFramebuffer() override;
+     void SwapBuffersBegin() override;
+     void SwapBuffersEnd() override;
+     double GetTime() override;
+@@ -51,7 +55,7 @@ class GfxWindowBackendSDL2 final : public GfxWindowBackend {
+     void OnKeyup(int scancode) const;
+     void OnMouseButtonDown(int btn) const;
+     void OnMouseButtonUp(int btn) const;
+-    void SyncFramerateWithTime() const;
++    void SyncFramerateWithTime();
+ 
+     SDL_Window* mWnd;
+     SDL_Rect mCursorClip;
+@@ -64,8 +68,30 @@ class GfxWindowBackendSDL2 final : public GfxWindowBackend {
+     int mBsdTick; // store kern.clockrate's tick (microseconds) to adjust sleep timing
+ #endif
+     // OTRTODO: These are redundant. Info can be queried from SDL.
++    // On the Miyoo A30 these stay at the LOGICAL game size (640x480); the SDL
++    // window itself is created at the physical portrait size (480x640).
+     int mWindowWidth = 640;
+     int mWindowHeight = 480;
++#if defined(MIYOO_A30)
++    // Offscreen landscape screen target (Fast3D fb 0). Rotated onto the
++    // physical portrait window by the present pass in SwapBuffersBegin().
++    GLuint mScreenFbo = 0;
++    GLuint mScreenTex = 0;
++    GLuint mScreenRbo = 0;
++    // Fullscreen-quad program that samples mScreenTex with the -90 degree
++    // (clockwise) rotation.
++    GLuint mPresentProg = 0;
++    GLuint mPresentVbo = 0;
++    GLint mPresentPosLoc = -1;
++    GLint mPresentUvLoc = -1;
++    GLint mPresentSamplerLoc = -1;
++    // Centred sub-rect of the screen texture sampled by the present pass
++    // (scale 1, offset 0 = the whole frame).
++    GLint mPresentUvScaleLoc = -1;
++    GLint mPresentUvOffsetLoc = -1;
++    void CreateScreenFramebuffer();
++    void CreatePresentProgram();
++#endif
+     void (*mOnAllKeysUp)();
+ };
+ } // namespace Fast
+diff --git a/include/fast/backends/gfx_window_manager_api.h b/include/fast/backends/gfx_window_manager_api.h
+index 7f8b28c1ac376378aaacc0270d54bc06d15419e7..619e2bff5d5d597540316e19de994cf5d52c9877 100644
+--- a/include/fast/backends/gfx_window_manager_api.h
++++ b/include/fast/backends/gfx_window_manager_api.h
+@@ -35,6 +35,12 @@ class GfxWindowBackend {
+     virtual bool IsWindowVisible() {
+         return true;
+     }
++    // The framebuffer Fast3D's fb 0 should render into. 0 means the default
++    // window framebuffer. The A30 returns an offscreen 640x480 FBO that is
++    // rotated onto the physical 480x640 window in SwapBuffersBegin().
++    virtual uint32_t GetScreenFramebuffer() {
++        return 0;
++    }
+     virtual void SwapBuffersBegin() = 0;
+     virtual void SwapBuffersEnd() = 0;
+     virtual double GetTime() = 0;
+diff --git a/include/ship/audio/SDLAudioPlayer.h b/include/ship/audio/SDLAudioPlayer.h
+index ac61dd36ed06bda387b12a316b128491fe2ca789..02cfde2fd836045458d772e29458000eaeee3001 100644
+--- a/include/ship/audio/SDLAudioPlayer.h
++++ b/include/ship/audio/SDLAudioPlayer.h
+@@ -29,6 +29,14 @@ class SDLAudioPlayer final : public AudioPlayer {
+      */
+     int Buffered() override;
+ 
++    /**
++     * @brief Starts device playback after the caller has primed the queue.
++     *
++     * The device is opened paused so no samples are consumed before the game's
++     * audio thread exists. Safe to call more than once.
++     */
++    void StartPlayback();
++
+   protected:
+     /**
+      * @brief Opens the SDL audio device with the configured settings.
+@@ -51,5 +59,6 @@ class SDLAudioPlayer final : public AudioPlayer {
+   private:
+     SDL_AudioDeviceID mDevice = 0; ///< Handle to the opened SDL audio device.
+     int32_t mNumChannels = 2;      ///< Number of output channels (2 for stereo, 6 for 5.1).
++    bool mStarted = false;         ///< True once StartPlayback() has unpaused the device.
+ };
+ } // namespace Ship
+diff --git a/src/fast/Fast3dGui.cpp b/src/fast/Fast3dGui.cpp
+index 32013eba81810d98c8d3f925608a85112fb95e90..22f25613f805bdc63b1395225d9f7b0728ee6af2 100644
+--- a/src/fast/Fast3dGui.cpp
++++ b/src/fast/Fast3dGui.cpp
+@@ -34,6 +34,15 @@
+ #include <imgui_impl_sdl2.h>
+ #endif
+ 
++#if defined(MIYOO_A30)
++// The A30 renders the whole game + ImGui into an offscreen 640x480 screen
++// framebuffer which is rotated at present time; ImGui needs the raw GL entry
++// points to bind it before ImGui_ImplOpenGL3_RenderDrawData.
++#define GL_GLEXT_PROTOTYPES 1
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++#endif
++
+ #if defined(ENABLE_DX11) || defined(ENABLE_DX12)
+ #include <imgui_impl_dx11.h>
+ #include <imgui_impl_win32.h>
+@@ -221,6 +230,9 @@ void Fast3dGui::ImGuiBackendInit() {
+         case WindowBackend::FAST3D_SDL_OPENGL:
+ #ifdef __APPLE__
+             ImGui_ImplOpenGL3_Init("#version 410 core");
++#elif USE_OPENGLES && defined(MIYOO_A30)
++            // Mali-450 on the A30 only understands GLSL ES 1.00.
++            ImGui_ImplOpenGL3_Init("#version 100");
+ #elif USE_OPENGLES
+             ImGui_ImplOpenGL3_Init("#version 300 es");
+ #else
+@@ -324,6 +336,18 @@ void Fast3dGui::ImGuiWMNewFrame() {
+         case WindowBackend::FAST3D_SDL_METAL:
+         case WindowBackend::FAST3D_SDL_VULKAN:
+             ImGui_ImplSDL2_NewFrame();
++#if defined(MIYOO_A30)
++            // The SDL window is physical 480x640 (portrait), but the game and
++            // the whole ImGui pass render into the logical 640x480 landscape
++            // screen framebuffer. Keep ImGui in that logical space so its
++            // layout and draw data match the FBO it is rendered into.
++            {
++                ImGuiIO& io = ImGui::GetIO();
++                const auto wnd = Ship::Context::GetRawInstance()->GetWindow();
++                io.DisplaySize = ImVec2((float)wnd->GetWidth(), (float)wnd->GetHeight());
++                io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
++            }
++#endif
+ #ifdef __IOS__
+             // Run ImGui in drawable-pixel space (the rest of the engine works in
+             // pixels); touch input is scaled to match in HandleWindowEvents.
+@@ -362,8 +386,41 @@ void Fast3dGui::ImGuiRenderDrawData(ImDrawData* data) {
+     switch (mImpl.Backend) {
+ #ifdef ENABLE_OPENGL
+         case WindowBackend::FAST3D_SDL_OPENGL:
++#if defined(MIYOO_A30)
++        {
++            // The game (fb 0) lives in the offscreen landscape screen FBO on
++            // the A30. ImGui has to land in that same buffer so menus and
++            // overlays stay aligned with the game; the rotated present pass in
++            // SwapBuffersBegin() then blits the combined image to the window.
++            auto interp = mInterpreter.lock();
++            const GLuint screenFbo =
++                interp ? static_cast<GLuint>(interp->GetCurrentRenderingAPI()->GetScreenFramebuffer()) : 0;
++            GLint prevFbo = 0;
++            GLint prevVao = 0;
++            GLint prevViewport[4] = { 0, 0, 0, 0 };
++            if (screenFbo != 0) {
++                glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
++                glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &prevVao);
++                glGetIntegerv(GL_VIEWPORT, prevViewport);
++                glBindFramebuffer(GL_FRAMEBUFFER, screenFbo);
++                glViewport(0, 0, (GLsizei)data->DisplaySize.x, (GLsizei)data->DisplaySize.y);
++                // ImGui's ES2 backend does not create its own VAO, so bind the
++                // default one: its vertex-attrib pointers must not clobber the
++                // Fast3D VAO's cached attribute layout.
++                glBindVertexArrayOES(0);
++            }
+             ImGui_ImplOpenGL3_RenderDrawData(data);
++            if (screenFbo != 0) {
++                glBindVertexArrayOES((GLuint)prevVao);
++                glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
++                glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
++            }
+             break;
++        }
++#else
++            ImGui_ImplOpenGL3_RenderDrawData(data);
++            break;
++#endif
+ #endif
+ 
+ #ifdef __APPLE__
+diff --git a/src/fast/Fast3dWindow.cpp b/src/fast/Fast3dWindow.cpp
+index 80d64f25b4c38c3dfcaf9b32ab00df2c93a1585c..1f2b6f9a8105c25cc24fe4ee98c1f9254bfc4c05 100644
+--- a/src/fast/Fast3dWindow.cpp
++++ b/src/fast/Fast3dWindow.cpp
+@@ -2,6 +2,13 @@
+ 
+ #include <thread>
+ #include <chrono>
++#if defined(MIYOO_A30)
++#include <cstdlib>
++// Implemented in the game's src/port/A30Menu.cpp (libultraship cannot include
++// the game's headers directly).
++extern "C" int GameEngine_A30MenuHandleKey(int scancode);
++extern "C" void GameEngine_A30MenuToggle(void);
++#endif
+ 
+ #include "ship/Context.h"
+ #include "ship/config/Config.h"
+@@ -383,6 +390,18 @@ bool Fast3dWindow::KeyUp(int32_t scancode) {
+ }
+ 
+ bool Fast3dWindow::KeyDown(int32_t scancode) {
++#if defined(MIYOO_A30)
++    // HOME opens/closes the in-game menu (RESUME / SAVE STATE / LOAD STATE /
++    // CONTROLS / EXIT GAME). While it is open it swallows every pad key so the
++    // game never sees menu navigation.
++    if (GameEngine_A30MenuHandleKey(scancode) != 0) {
++        return true;
++    }
++    if (scancode == Ship::LUS_KB_ESCAPE) {
++        GameEngine_A30MenuToggle();
++        return true;
++    }
++#endif
+     bool isProcessed = Ship::Context::GetRawInstance()->GetControlDeck()->ProcessKeyboardEvent(
+         Ship::KbEventType::LUS_KB_EVENT_KEY_DOWN, static_cast<Ship::KbScancode>(scancode));
+     Ship::Context::GetRawInstance()->GetWindow()->SetLastScancode(scancode);
+diff --git a/src/fast/backends/gfx_opengl.cpp b/src/fast/backends/gfx_opengl.cpp
+index 91487960a523b8e1adf5c3d49737fb47e7decd30..db129978e6272a27a11012fdbb751a6b2aa425d6 100644
+--- a/src/fast/backends/gfx_opengl.cpp
++++ b/src/fast/backends/gfx_opengl.cpp
+@@ -4,10 +4,19 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+ #include <map>
+ #include <unordered_map>
+ 
++#if defined(MIYOO_A30)
++#include <chrono>
++extern "C" {
++extern int g_a30ShaderWarmup;
++void A30PerfLog(const char* fmt, ...);
++}
++#endif
++
+ #ifndef _LANGUAGE_C
+ #define _LANGUAGE_C
+ #endif
+@@ -19,6 +28,7 @@
+ #endif
+ 
+ #include "fast/backends/gfx_opengl.h"
++#include "fast/backends/gfx_window_manager_api.h"
+ #include "ship/window/gui/Gui.h"
+ #include <prism/processor.h>
+ #include <fstream>
+@@ -27,6 +37,22 @@
+ #include "fast/interpreter.h"
+ #include "ship/config/ConsoleVariable.h"
+ 
++#if defined(MIYOO_A30)
++// A30: the Mali driver exposes GLES 2.0 only. ES3-sized enums are accepted at
++// compile time by the gl3.h header but rejected at runtime: glTexImage2D with
++// an unknown internal format creates NO storage (textures then sample
++// (0,0,0,1) - "no textures"), and the packed depth-stencil format must be the
++// OES_packed_depth_stencil one.
++#ifndef GL_DEPTH24_STENCIL8_OES
++#define GL_DEPTH24_STENCIL8_OES 0x88F1
++#endif
++#define A30_TEX_INTERNAL GL_RGBA                  // not GL_RGBA8 (ES3-only)
++#define A30_DEPTH_FORMAT GL_DEPTH24_STENCIL8_OES  // not GL_DEPTH24_STENCIL8 (ES3-only)
++#else
++#define A30_TEX_INTERNAL GL_RGBA8
++#define A30_DEPTH_FORMAT GL_DEPTH24_STENCIL8
++#endif // MIYOO_A30
++
+ namespace Fast {
+ int GfxRenderingAPIOGL::GetMaxTextureSize() {
+     GLint max_texture_size;
+@@ -38,6 +64,37 @@ const char* GfxRenderingAPIOGL::GetName() {
+     return "OpenGL";
+ }
+ 
++void GfxRenderingAPIOGL::SetWindowBackend(GfxWindowBackend* wapi) {
++    mWapi = wapi;
++}
++
++uint32_t GfxRenderingAPIOGL::GetScreenFramebuffer() {
++#if defined(MIYOO_A30)
++    return mWapi != nullptr ? mWapi->GetScreenFramebuffer() : 0;
++#else
++    return 0;
++#endif
++}
++
++/*
++ * Fast3D calls framebuffer "0" the screen. On desktop GL/GLES that is the
++ * default framebuffer (name 0). On the Miyoo A30 the window backend owns an
++ * offscreen 640x480 FBO which acts as the screen; fb 0 is always resolved to
++ * it here. No second real FBO is created for id 0 (mFrameBuffers[0].fbo stays
++ * 0 and is never used on that path).
++ */
++GLuint GfxRenderingAPIOGL::ResolveFBO(uint32_t fb_id) const {
++#if defined(MIYOO_A30)
++    if (fb_id == 0 && mWapi != nullptr) {
++        const GLuint screenFbo = (GLuint)mWapi->GetScreenFramebuffer();
++        if (screenFbo != 0) {
++            return screenFbo;
++        }
++    }
++#endif
++    return mFrameBuffers[fb_id].fbo;
++}
++
+ GfxClipParameters GfxRenderingAPIOGL::GetClipParameters() {
+     return { false, mFrameBuffers[mCurrentFrameBuffer].invertY };
+ }
+@@ -322,7 +379,42 @@ std::optional<std::string> opengl_include_fs(const std::string& path) {
+     return *inc;
+ }
+ 
++#if defined(MIYOO_A30)
++// The A30's Mali GLES 2.0 driver does not expose GL_EXT_frag_depth, so
++// gl_FragDepthEXT and its #extension directive have to be omitted there.
++// Cached: the extension string does not change for the life of the context.
++static bool A30SupportsFragDepth() {
++    static int cached = -1;
++    if (cached < 0) {
++        const char* exts = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
++        cached = (exts != nullptr && strstr(exts, "GL_EXT_frag_depth") != nullptr) ? 1 : 0;
++    }
++    return cached == 1;
++}
++
++
++#endif
++
+ std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
++#if defined(MIYOO_A30)
++    // GLSL ES 1.00 requires #extension directives to precede every
++    // non-preprocessor token, so they have to live inside GLSL_VERSION (which
++    // is emitted before the precision statements), not in the shader body.
++    // Only request the extensions the compiled variant actually needs.
++    std::string a30GlslVersion = "#version 100\n";
++    const bool a30FragDepth = A30SupportsFragDepth();
++    if (cc_features.opt_prim_depth && a30FragDepth) {
++        a30GlslVersion += "#extension GL_EXT_frag_depth : enable\n";
++    }
++    if (cc_features.opt_mip_lod) {
++        a30GlslVersion += "#extension GL_EXT_shader_texture_lod : enable\n";
++    }
++    if (cc_features.opt_mip_lod || cc_features.uses_lod_frac ||
++        (cc_features.opt_tex_lod && cc_features.usedTextures[0] && cc_features.usedTextures[1])) {
++        a30GlslVersion += "#extension GL_OES_standard_derivatives : enable\n";
++    }
++    a30GlslVersion += "precision highp float;\nprecision highp int;\nprecision highp sampler2D;";
++#endif
+     prism::Processor processor;
+     prism::ContextItems mContext = {
+         { "BACKEND", "opengl" },
+@@ -385,7 +477,37 @@ std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
+         { "core_opengl", true },
+         { "texture", "texture" },
+         { "vOutColor", "vOutColor" },
++        { "es2", false },
++        { "no_zscale", false },
+ #elif defined(USE_OPENGLES)
++#if defined(MIYOO_A30)
++        // GLES 2.0 / GLSL ES 1.00 fragment stage: no `out` variables, use
++        // gl_FragColor, `varying` for stage inputs and texture2D() for sampling.
++        // `opengles` is false here so the shader's `out vec4 vOutColor;`
++        // declaration (guarded by `@if(core_opengl || opengles)`) is omitted;
++        // {vOutColor} then expands to gl_FragColor. `es2` selects the
++        // GLSL-ES-1.00-compatible bodies for the few ES3-only constructs.
++        { "GLSL_VERSION", a30GlslVersion },
++        { "attr", "varying" },
++        { "opengles", false },
++        { "core_opengl", false },
++        { "texture", "texture2D" },
++        { "vOutColor", "gl_FragColor" },
++        { "es2", true },
++        // A30 depth mapping (desktop-faithful): keep the RAW N64 half-range
++        // (no_zscale=true, no `gl_Position.z *= 0.3`), exactly like desktop
++        // GL, so geometry window depth occupies the N64 half-range [0.5, 1.0]
++        // (z/w in [0, ~2], far end saturates at 1.0). Sprites (G_ZS_PRIM) keep
++        // their raw prim_depth register value (see SetCurrentPrimDepth,
++        // MIYOO_A30) applied in the vertex stage (fast3d_vs.glsli
++        // prim_vs_depth): G_ZS_PRIM sprites at depth ~0.9995 sit at the FAR
++        // end of the half-range, so LEQUAL hides them behind nearer geometry
++        // (buildings, street) and shows them over the cleared (far, 1.0)
++        // background — the desktop-verified, N64-faithful behavior.
++        { "no_zscale", true },
++        { "prim_vs_depth", cc_features.opt_prim_depth && !a30FragDepth },
++        { "es2_frag_depth", a30FragDepth },
++#else
+ #ifdef __EMSCRIPTEN__
+         { "GLSL_VERSION", "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;" },
+ #else
+@@ -396,6 +518,9 @@ std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
+         { "core_opengl", false },
+         { "texture", "texture" },
+         { "vOutColor", "vOutColor" },
++        { "es2", false },
++        { "no_zscale", false },
++#endif
+ #else
+         { "GLSL_VERSION", "#version 130" },
+         { "attr", "varying" },
+@@ -403,6 +528,8 @@ std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
+         { "core_opengl", false },
+         { "texture", "texture2D" },
+         { "vOutColor", "gl_FragColor" },
++        { "es2", false },
++        { "no_zscale", false },
+ #endif
+     };
+     // Inject current values for @setting-declared tweakables (compile-time)
+@@ -449,6 +576,11 @@ static prism::ContextTypes* UpdateFloats(prism::ContextTypes* _, prism::ContextT
+ 
+ static std::string BuildVsShader(const CCFeatures& cc_features) {
+     numFloats = 4;
++#if defined(MIYOO_A30)
++    // Needed by the A30 token map below (prim_vs_depth). Same cached helper the
++    // fragment stage uses; the extension string is static per context.
++    const bool a30FragDepth = A30SupportsFragDepth();
++#endif
+     prism::Processor processor;
+     prism::ContextItems mContext = { { "BACKEND", "opengl" },
+                                      { "BACKEND_OPENGL", true },
+@@ -473,17 +605,41 @@ static std::string BuildVsShader(const CCFeatures& cc_features) {
+                                      { "GLSL_VERSION", "#version 410 core" },
+                                      { "attr", "in" },
+                                      { "out", "out" },
+-                                     { "opengles", false }
++                                     { "opengles", false },
++                                     { "es2", false },
++                                     { "no_zscale", false }
+ #elif defined(USE_OPENGLES)
++#if defined(MIYOO_A30)
++                                     // GLSL ES 1.00 vertex stage: `attribute`
++                                     // inputs, `varying` outputs. `opengles` stays
++                                     // true for the GLES depth-range adjustment.
++                                     { "GLSL_VERSION", "#version 100\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;" },
++                                     { "attr", "attribute" },
++                                     { "out", "varying" },
++                                     { "opengles", true },
++                                     { "es2", true },
++                                     // no_zscale=true -> keep the raw N64 half-range
++                                     // (desktop-faithful): geometry window depth is
++                                     // [0.5, 1.0] and sprite prim_depth (applied in
++                                     // the vertex stage) is NOT remapped - see
++                                     // SetCurrentPrimDepth.
++                                     { "no_zscale", true },
++                                     { "prim_vs_depth", cc_features.opt_prim_depth && !a30FragDepth }
++#else
+                                      { "GLSL_VERSION", "#version 300 es" },
+                                      { "attr", "in" },
+                                      { "out", "out" },
+-                                     { "opengles", true }
++                                     { "opengles", true },
++                                     { "es2", false },
++                                     { "no_zscale", false }
++#endif
+ #else
+                                      { "GLSL_VERSION", "#version 110" },
+                                      { "attr", "attribute" },
+                                      { "out", "varying" },
+-                                     { "opengles", false }
++                                     { "opengles", false },
++                                     { "es2", false },
++                                     { "no_zscale", false }
+ #endif
+     };
+     // Inject current values for @setting-declared tweakables (compile-time)
+@@ -527,6 +683,9 @@ void GfxRenderingAPIOGL::ClearShaderCache() {
+ }
+ 
+ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, uint64_t shader_id1) {
++#if defined(MIYOO_A30)
++    const auto a30ShaderStart = std::chrono::steady_clock::now();
++#endif
+     CCFeatures cc_features;
+     gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
+     const auto fs_buf = BuildFsShader(cc_features);
+@@ -543,9 +702,22 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
+         GLint max_length = 0;
+         glGetShaderiv(vertex_shader, GL_INFO_LOG_LENGTH, &max_length);
+         char error_log[1024];
++#if defined(MIYOO_A30)
++        // A30: this path used to abort silently. Log the driver message and the
++        // generated GLSL ES 1.00 source so shader-porting issues are actionable.
++        SPDLOG_ERROR("Vertex shader compilation failed (shader_id0={:#x}, shader_id1={:#x})", shader_id0, shader_id1);
++        if (max_length > 0) {
++            glGetShaderInfoLog(vertex_shader, std::min<GLint>(max_length, (GLint)sizeof(error_log) - 1), &max_length,
++                               error_log);
++            error_log[std::min<GLint>(max_length, (GLint)sizeof(error_log) - 1)] = '\0';
++            SPDLOG_ERROR("driver log: {}", error_log);
++        }
++        SPDLOG_ERROR("--- vertex shader source ---\n{}\n--- end ---", vs_buf);
++#else
+         // fprintf(stderr, "Vertex shader compilation failed\n");
+         glGetShaderInfoLog(vertex_shader, max_length, &max_length, &error_log[0]);
+         // fprintf(stderr, "%s\n", &error_log[0]);
++#endif
+         abort();
+     }
+ 
+@@ -681,6 +853,16 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
+         glUniform1i(sampler_location, SHADER_PALETTE_TEXTURE);
+     }
+ 
++#if defined(MIYOO_A30)
++    if (!g_a30ShaderWarmup) {
++        // [a30perf] Log every variant still compiled on first use so it can be
++        // added to the boot warmup list.
++        const unsigned int us = (unsigned int) std::chrono::duration_cast<std::chrono::microseconds>(
++            std::chrono::steady_clock::now() - a30ShaderStart).count();
++        A30PerfLog("[a30perf] shader %ums id0=%llx id1=%llx", us / 1000,
++                   (unsigned long long) shader_id0, (unsigned long long) shader_id1);
++    }
++#endif
+     return prg;
+ }
+ 
+@@ -727,14 +909,16 @@ void GfxRenderingAPIOGL::UploadTexture(const uint8_t* rgba32_buf, uint32_t width
+     if (width == 0 || height == 0) {
+         return;
+     }
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
++    glTexImage2D(GL_TEXTURE_2D, 0, A30_TEX_INTERNAL, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
+     TextureInfo& info = textures[mCurrentTextureIds[mCurrentTile]];
+     info.width = width;
+     info.height = height;
+     if (info.mip_levels > 1) {
+         // Recycled texture id previously held a mip chain; restrict sampling to
+         // the base level so the texture stays complete.
++        #if !defined(MIYOO_A30)
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
++        #endif // !MIYOO_A30
+     }
+     info.mip_levels = 1;
+     info.auto_mipmaps = false;
+@@ -745,11 +929,23 @@ void GfxRenderingAPIOGL::UploadTextureMip(const uint8_t* rgba32_buf, uint32_t wi
+     if (width == 0 || height == 0) {
+         return;
+     }
+-    glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
++    #if defined(MIYOO_A30)
++    // GLES2: no mip chains for non-POT textures and no GL_TEXTURE_MAX_LEVEL;
++    // upload the base level only.
++    if (level != 0) {
++        return;
++    }
++    #endif // MIYOO_A30
++    glTexImage2D(GL_TEXTURE_2D, level, A30_TEX_INTERNAL, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
+     if (level == 0) {
+         TextureInfo& info = textures[mCurrentTextureIds[mCurrentTile]];
+         info.width = width;
+         info.height = height;
++        #if defined(MIYOO_A30)
++        info.mip_levels = 1;
++        info.auto_mipmaps = false;
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (mNextTextureAutoMipmap ? GL_LINEAR : GL_NEAREST));
++        #else
+         info.mip_levels = totalLevels;
+         info.auto_mipmaps = mNextTextureAutoMipmap;
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)totalLevels - 1);
+@@ -757,6 +953,7 @@ void GfxRenderingAPIOGL::UploadTextureMip(const uint8_t* rgba32_buf, uint32_t wi
+         // run again when the wrap/filter state happens to match its defaults.
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                         info.auto_mipmaps ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST);
++        #endif // MIYOO_A30
+     }
+ }
+ 
+@@ -820,6 +1017,17 @@ void GfxRenderingAPIOGL::SetDepthTestAndMask(bool depth_test, bool z_upd) {
+ }
+ 
+ void GfxRenderingAPIOGL::SetCurrentPrimDepth(float depth) {
++#if defined(MIYOO_A30)
++    // A30 (Mali-400, no GL_EXT_frag_depth): G_ZS_PRIM sprites take their fixed
++    // depth in the vertex stage (fast3d_vs.glsli prim_vs_depth), where
++    // window_depth = prim_depth. That stage keeps the RAW N64 half-range
++    // (no_zscale=true, no z compression), so the sprite uniform must NOT be
++    // remapped: the register value already places G_ZS_PRIM sprites at the far
++    // end (~0.9995) of the shared [0.5, 1.0] range, exactly like desktop GL,
++    // where LEQUAL hides them behind nearer geometry and shows them over the
++    // cleared (far) background. A d -> 0.3d+0.35 remap (used while geometry
++    // was compressed to [0.35,0.65]) misplaced sprites mid-scene.
++#endif
+     if (depth != mCurrentPrimDepth) {
+         mCurrentPrimDepth = depth;
+         mPrimDepthDirty = true;
+@@ -985,7 +1193,7 @@ void GfxRenderingAPIOGL::Init() {
+ 
+     glGenRenderbuffers(1, &mPixelDepthRb);
+     glBindRenderbuffer(GL_RENDERBUFFER, mPixelDepthRb);
+-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1, 1);
++    glRenderbufferStorage(GL_RENDERBUFFER, A30_DEPTH_FORMAT, 1, 1);
+     glBindRenderbuffer(GL_RENDERBUFFER, 0);
+ 
+     glGenFramebuffers(1, &mPixelDepthFb);
+@@ -1028,7 +1236,7 @@ int GfxRenderingAPIOGL::CreateFramebuffer() {
+     GLuint rbo;
+     glGenRenderbuffers(1, &rbo);
+     glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1, 1);
++    glRenderbufferStorage(GL_RENDERBUFFER, A30_DEPTH_FORMAT, 1, 1);
+     glBindRenderbuffer(GL_RENDERBUFFER, 0);
+ 
+     GLuint fbo;
+@@ -1054,7 +1262,7 @@ void GfxRenderingAPIOGL::UpdateFramebufferParameters(int fb_id, uint32_t width,
+     height = std::max(height, 1U);
+     msaa_level = std::min(msaa_level, (uint32_t)mMaxMsaaLevel);
+ 
+-    glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)fb_id));
+ 
+     if (fb_id != 0) {
+         if (fb.width != width || fb.height != height || fb.msaa_level != msaa_level) {
+@@ -1076,7 +1284,7 @@ void GfxRenderingAPIOGL::UpdateFramebufferParameters(int fb_id, uint32_t width,
+             (fb.width != width || fb.height != height || fb.msaa_level != msaa_level || !fb.has_depth_buffer)) {
+             glBindRenderbuffer(GL_RENDERBUFFER, fb.rbo);
+             if (msaa_level <= 1) {
+-                glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
++                glRenderbufferStorage(GL_RENDERBUFFER, A30_DEPTH_FORMAT, width, height);
+             } else {
+                 glRenderbufferStorageMultisample(GL_RENDERBUFFER, msaa_level, GL_DEPTH24_STENCIL8, width, height);
+             }
+@@ -1103,8 +1311,26 @@ void GfxRenderingAPIOGL::StartDrawToFramebuffer(int fb_id, float noise_scale) {
+     if (noise_scale != 0.0f) {
+         mCurrentNoiseScale = 1.0f / noise_scale;
+     }
+-    glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)fb_id));
+     mCurrentFrameBuffer = fb_id;
++#if defined(MIYOO_A30)
++    // One-shot report of the off-screen screen framebuffer's depth/stencil setup.
++    // This MUST be non-zero: an FBO without a depth attachment is still reported
++    // as COMPLETE by GLES, and with no depth buffer every fragment passes the
++    // depth test, so the scene renders in submission order (characters over
++    // scenery, decals flickering).
++    static bool a30DepthInfoLogged = false;
++    if (!a30DepthInfoLogged && fb_id == 0) {
++        a30DepthInfoLogged = true;
++        GLint depthBits = 0, stencilBits = 0;
++        glGetIntegerv(GL_DEPTH_BITS, &depthBits);
++        glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
++        SPDLOG_INFO("[a30] screen framebuffer depth={} stencil={}", (int)depthBits, (int)stencilBits);
++        if (depthBits == 0) {
++            SPDLOG_ERROR("[a30] screen framebuffer has NO depth buffer - depth ordering will be wrong");
++        }
++    }
++#endif
+ }
+ 
+ void GfxRenderingAPIOGL::ClearFramebuffer(bool color, bool depth) {
+@@ -1144,8 +1370,8 @@ void GfxRenderingAPIOGL::ClearDepthRegion(int x, int y, int w, int h) {
+ void GfxRenderingAPIOGL::ResolveMSAAColorBuffer(int fb_id_target, int fb_id_source) {
+     FramebufferOGL& fb_dst = mFrameBuffers[fb_id_target];
+     FramebufferOGL& fb_src = mFrameBuffers[fb_id_source];
+-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_dst.fbo);
+-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_src.fbo);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ResolveFBO((uint32_t)fb_id_target));
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, ResolveFBO((uint32_t)fb_id_source));
+ 
+     // Disabled for blit
+     if (mLastScissorEnabled != 0) {
+@@ -1155,7 +1381,7 @@ void GfxRenderingAPIOGL::ResolveMSAAColorBuffer(int fb_id_target, int fb_id_sour
+ 
+     glBlitFramebuffer(0, 0, fb_src.width, fb_src.height, 0, 0, fb_dst.width, fb_dst.height, GL_COLOR_BUFFER_BIT,
+                       GL_NEAREST);
+-    glBindFramebuffer(GL_FRAMEBUFFER, mCurrentFrameBuffer);
++    glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)mCurrentFrameBuffer));
+ 
+     if (mLastScissorEnabled != 1) {
+         mLastScissorEnabled = 1;
+@@ -1222,8 +1448,8 @@ void GfxRenderingAPIOGL::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX0
+             fb_resolve = mFrameBuffers[fb_resolve_id];
+         }
+ 
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo);
+-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_resolve.fbo);
++        glBindFramebuffer(GL_READ_FRAMEBUFFER, ResolveFBO((uint32_t)fb_src_id));
++        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ResolveFBO((uint32_t)fb_resolve_id));
+ 
+         glBlitFramebuffer(0, 0, src.width, src.height, 0, 0, src.width, src.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+ 
+@@ -1232,8 +1458,31 @@ void GfxRenderingAPIOGL::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX0
+         src = fb_resolve;
+     }
+ 
+-    glBindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo);
+-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst.fbo);
++#if defined(MIYOO_A30)
++    // ES2 has no glBlitFramebuffer. The port's copies are equal-size full-frame
++    // mirrors (previous frame for blur overlays, scene mirror), so copy the read
++    // framebuffer straight into the destination framebuffer's colour texture.
++    // Without this the mirror texture stays uninitialised and blur overlays
++    // paint a flat tint over the scene.
++    if (dst.clrbuf != 0 && src.invertY == dst.invertY && srcY1 > srcY0 && dstY1 > dstY0 &&
++        srcX1 - srcX0 == dstX1 - dstX0 && srcY1 - srcY0 == dstY1 - dstY0) {
++        GLint prevActive = GL_TEXTURE0;
++        GLint prevTexture = 0;
++        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
++        glActiveTexture(GL_TEXTURE0);
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
++        glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)fb_src_id));
++        glBindTexture(GL_TEXTURE_2D, dst.clrbuf);
++        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, dstX0, dstY0, srcX0, srcY0, dstX1 - dstX0, dstY1 - dstY0);
++        glBindTexture(GL_TEXTURE_2D, (GLuint)prevTexture);
++        glActiveTexture((GLenum)prevActive);
++        glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)mCurrentFrameBuffer));
++        return;
++    }
++#endif
++
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, ResolveFBO((uint32_t)fb_src_id));
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ResolveFBO((uint32_t)fb_dst_id));
+ 
+     // The 0 buffer is a double buffer so we need to choose the back to avoid imgui elements
+     if (fb_src_id == 0) {
+@@ -1244,7 +1493,7 @@ void GfxRenderingAPIOGL::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX0
+ 
+     glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+ 
+-    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)mCurrentFrameBuffer));
+ 
+     glReadBuffer(GL_BACK);
+ 
+@@ -1263,7 +1512,7 @@ void GfxRenderingAPIOGL::ReadFramebufferToCPU(int fb_id, uint32_t width, uint32_
+     // GL_RGBA + GL_UNSIGNED_SHORT_5_5_5_1 writes 4 separate u16 components per pixel
+     // (8 bytes) on some drivers (NVIDIA), not the packed 2 bytes the spec implies.
+     // Reading as RGBA8 and converting matches the DX11 path's approach.
+-    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[fb_id].fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)fb_id));
+ 
+     std::vector<uint8_t> rgba8(width * height * 4);
+     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba8.data());
+@@ -1276,7 +1525,7 @@ void GfxRenderingAPIOGL::ReadFramebufferToCPU(int fb_id, uint32_t width, uint32_
+         rgba16_buf[i] = (r << 11) | (g << 6) | (b << 1) | a;
+     }
+ 
+-    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)mCurrentFrameBuffer));
+ }
+ 
+ std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
+@@ -1289,7 +1538,7 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
+     // Otherwise we need to blit first to a new buffer then read it
+     if (coordinates.size() == 1 && fb.msaa_level <= 1) {
+         uint32_t depth_stencil_value;
+-        glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
++        glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)fb_id));
+         int x = coordinates.begin()->first;
+         int y = coordinates.begin()->second;
+ #ifndef USE_OPENGLES // not supported on gles. Runs fine without it, but this may cause issues
+@@ -1304,14 +1553,14 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
+             glDeleteRenderbuffers(1, &mPixelDepthRb);
+             glGenRenderbuffers(1, &mPixelDepthRb);
+             glBindRenderbuffer(GL_RENDERBUFFER, mPixelDepthRb);
+-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, coordinates.size(), 1);
++            glRenderbufferStorage(GL_RENDERBUFFER, A30_DEPTH_FORMAT, coordinates.size(), 1);
+             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, mPixelDepthRb);
+             glBindRenderbuffer(GL_RENDERBUFFER, 0);
+ 
+             mPixelDepthRbSize = coordinates.size();
+         }
+ 
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fb.fbo);
++        glBindFramebuffer(GL_READ_FRAMEBUFFER, ResolveFBO((uint32_t)fb_id));
+         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mPixelDepthFb);
+ 
+         glDisable(GL_SCISSOR_TEST); // needed for the blit operation
+@@ -1343,14 +1592,26 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
+         }
+     }
+ 
+-    glBindFramebuffer(GL_FRAMEBUFFER, mCurrentFrameBuffer);
++    glBindFramebuffer(GL_FRAMEBUFFER, ResolveFBO((uint32_t)mCurrentFrameBuffer));
+ 
+     return res;
+ }
+ 
+ void GfxRenderingAPIOGL::SetTextureFilter(FilteringMode mode) {
+     gfx_texture_cache_clear();
++#if defined(MIYOO_A30)
++    // A30: Fast3D's "three point" filter is emulated in the fragment shader: the
++    // sampler is set to NEAREST and every texture sample costs three texture
++    // fetches plus the blend maths. On Mali-400 that dominates the large
++    // cutscene layers (measured ~146 ms of GPU time per frame for a few hundred
++    // triangles while the CPU only spent ~8 ms submitting them). Hardware
++    // bilinear is visually very close at this panel size and ~3x cheaper, so pin
++    // the A30 to FILTER_LINEAR regardless of the configured mode.
++    (void) mode;
++    mCurrentFilterMode = FILTER_LINEAR;
++#else
+     mCurrentFilterMode = mode;
++#endif
+ }
+ 
+ FilteringMode GfxRenderingAPIOGL::GetTextureFilter() {
+diff --git a/src/fast/backends/gfx_sdl2.cpp b/src/fast/backends/gfx_sdl2.cpp
+index 4cf6b8f05851d0263b154c26c57e96ad88a3a665..edc0dce5bb65f52452b82eda66a9c26150c3cd23 100644
+--- a/src/fast/backends/gfx_sdl2.cpp
++++ b/src/fast/backends/gfx_sdl2.cpp
+@@ -1,6 +1,8 @@
+ #if defined(ENABLE_OPENGL) || defined(__APPLE__)
+ 
+ #include <stdio.h>
++#include <stdlib.h>
++#include <vector>
+ 
+ #include "fast/Fast3dWindow.h"
+ 
+@@ -16,6 +18,17 @@
+ #include "ship/window/FileDropMgr.h"
+ #include "fast/backends/gfx_sdl.h"
+ 
++#if defined(MIYOO_A30)
++extern "C" {
++// Provided by the game side (src/port/A30Menu.cpp and patches/CameraPatches.cpp):
++// whether the in-game menu is up, whether this frame draws the standard
++// 296x200 field/battle camera viewport, and whether a battle is opening.
++int GameEngine_A30MenuIsOpen(void);
++int GameEngine_A30StandardViewport(void);
++
++}
++#endif
++
+ #ifdef __OpenBSD__
+ #include <sys/sysctl.h>
+ #include <sys/time.h>
+@@ -346,6 +359,224 @@ static LRESULT CALLBACK gfx_sdl_wnd_proc(HWND h_wnd, UINT message, WPARAM w_para
+ };
+ #endif
+ 
++#if defined(MIYOO_A30)
++// GLES2 has no core packed-depth-stencil attachment enum; the value comes from
++// OES_packed_depth_stencil (which Mali exports) but the old gl2ext.h shipped
++// with the toolchain omits the non-suffixed alias.
++#ifndef GL_DEPTH_STENCIL_ATTACHMENT
++#define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
++#endif
++
++static GLuint a30_compile_shader(GLenum type, const char* source) {
++    GLuint shader = glCreateShader(type);
++    glShaderSource(shader, 1, &source, nullptr);
++    glCompileShader(shader);
++    GLint ok = GL_FALSE;
++    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
++    if (ok != GL_TRUE) {
++        char log[1024] = {};
++        GLsizei len = 0;
++        glGetShaderInfoLog(shader, sizeof(log) - 1, &len, log);
++        SPDLOG_ERROR("A30 present shader compile failed: {}", log);
++        glDeleteShader(shader);
++        return 0;
++    }
++    return shader;
++}
++
++/*
++ * Fast3D fb 0 on the A30 is this offscreen landscape buffer. RGB/RGBA8 sized
++ * internal formats are not core GLES2, so ask for plain GL_RGBA and let the
++ * driver pick its 8-bit format (Mali-450 gives RGBA8). The stencil half of the
++ * packed depth24_stencil8 attachment is what the RDP decal passes use.
++ */
++void GfxWindowBackendSDL2::CreateScreenFramebuffer() {
++    const GLsizei w = (GLsizei)mWindowWidth;  // logical 640
++    const GLsizei h = (GLsizei)mWindowHeight; // logical 480
++
++    glGenTextures(1, &mScreenTex);
++    glBindTexture(GL_TEXTURE_2D, mScreenTex);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glBindTexture(GL_TEXTURE_2D, 0);
++
++    // A30: the packed depth-stencil renderbuffer is not universally supported on
++    // GLES2 drivers. When it is missing, the FBO still reports COMPLETE but has
++    // no depth at all -- every fragment then passes the depth test and the whole
++    // scene renders in submission order (characters over scenery, roof frames
++    // over roof tiles, decals that never z-fight properly). So verify that the
++    // attachment really allocated, and fall back to separate depth + stencil
++    // renderbuffers (both core GLES2) when it did not.
++    static GLuint sScreenDepthRbo = 0;
++    static GLuint sScreenStencilRbo = 0;
++
++    while (glGetError() != GL_NO_ERROR) {
++    }
++
++    bool packedOk = true;
++    glGenRenderbuffers(1, &mScreenRbo);
++    glBindRenderbuffer(GL_RENDERBUFFER, mScreenRbo);
++    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8_OES, w, h);
++    {
++        GLint rbW = 0, rbH = 0;
++        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &rbW);
++        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &rbH);
++        if (glGetError() != GL_NO_ERROR || (GLsizei)rbW < w || (GLsizei)rbH < h) {
++            packedOk = false;
++        }
++    }
++    glBindRenderbuffer(GL_RENDERBUFFER, 0);
++
++    glGenFramebuffers(1, &mScreenFbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, mScreenFbo);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mScreenTex, 0);
++
++    if (packedOk) {
++        while (glGetError() != GL_NO_ERROR) {
++        }
++        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, mScreenRbo);
++        if (glGetError() != GL_NO_ERROR) {
++            packedOk = false;
++        }
++    }
++
++    if (!packedOk) {
++        // Separate depth + stencil attachments: core GLES2, no extension needed.
++        // Prefer a 24-bit depth when OES_depth24 is advertised, else 16-bit.
++        const char* exts = (const char*)glGetString(GL_EXTENSIONS);
++        const GLenum depthFormat =
++            (exts != nullptr && strstr(exts, "GL_OES_depth24")) ? (GLenum)0x81A6 /* GL_DEPTH_COMPONENT24_OES */
++                                                                : (GLenum)GL_DEPTH_COMPONENT16;
++        glGenRenderbuffers(1, &sScreenDepthRbo);
++        glBindRenderbuffer(GL_RENDERBUFFER, sScreenDepthRbo);
++        glRenderbufferStorage(GL_RENDERBUFFER, depthFormat, w, h);
++        glBindRenderbuffer(GL_RENDERBUFFER, 0);
++        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sScreenDepthRbo);
++
++        glGenRenderbuffers(1, &sScreenStencilRbo);
++        glBindRenderbuffer(GL_RENDERBUFFER, sScreenStencilRbo);
++        glRenderbufferStorage(GL_RENDERBUFFER, GL_STENCIL_INDEX8, w, h);
++        glBindRenderbuffer(GL_RENDERBUFFER, 0);
++        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, sScreenStencilRbo);
++    }
++
++    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++    if (status != GL_FRAMEBUFFER_COMPLETE) {
++        SPDLOG_ERROR("A30 screen framebuffer incomplete: 0x{:x}", (unsigned)status);
++    }
++    {
++        SPDLOG_INFO("[a30] screen framebuffer attached (packed depth-stencil={}): status=0x{:x}",
++                    packedOk ? 1 : 0, (unsigned)status);
++    }
++
++    glViewport(0, 0, w, h);
++    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++}
++
++/*
++ * Rotated present pass.
++ *
++ * The game is rendered upright in a 640x480 texture (u right, v up in GL
++ * texture space). It must fill the 480x640 portrait window rotated 90 degrees
++ * so that the game top edge meets the window edge the user expects.
++ *
++ * The rotation direction was flipped to match the user-expected orientation
++ * (the uv column below is the transpose of the first table used here). If the
++ * image reads upside-down/mirrored again, transpose the uv column back (i.e.
++ * use uv (v,u) rather than uv (u,v)).
++ *
++ * Consequence for the four window corners (window coords: x right, y down):
++ *   window top-left  = game bottom-left  -> uv (1,1)
++ *   window top-right = game top-left     -> uv (1,0)
++ *   window bottom-right = game bottom-right -> uv (0,0)
++ *   window bottom-left  = game top-right -> uv (0,1)
++ *
++ * Vertices are stored in triangle-strip order BL, BR, TL, TR with interleaved
++ * aPos.xy (window clip space, y up) and aUv.xy.
++ */
++void GfxWindowBackendSDL2::CreatePresentProgram() {
++    static const char* vsSrc = "#version 100\n"
++                               "attribute vec2 aPos;\n"
++                               "attribute vec2 aUv;\n"
++                               "uniform vec2 uUvScale;\n"
++                               "uniform vec2 uUvOffset;\n"
++                               "varying vec2 vUv;\n"
++                               "void main() {\n"
++                               "    vUv = aUv * uUvScale + uUvOffset;\n"
++                               "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
++                               "}\n";
++    static const char* fsSrc = "#version 100\n"
++                               "precision mediump float;\n"
++                               "varying vec2 vUv;\n"
++                               "uniform sampler2D s;\n"
++                               "void main() {\n"
++                               "    gl_FragColor = texture2D(s, vUv);\n"
++                               "}\n";
++
++    GLuint vs = a30_compile_shader(GL_VERTEX_SHADER, vsSrc);
++    GLuint fs = a30_compile_shader(GL_FRAGMENT_SHADER, fsSrc);
++    if (vs == 0 || fs == 0) {
++        if (vs != 0) {
++            glDeleteShader(vs);
++        }
++        if (fs != 0) {
++            glDeleteShader(fs);
++        }
++        return;
++    }
++
++    mPresentProg = glCreateProgram();
++    glAttachShader(mPresentProg, vs);
++    glAttachShader(mPresentProg, fs);
++    glLinkProgram(mPresentProg);
++    glDeleteShader(vs);
++    glDeleteShader(fs);
++
++    GLint ok = GL_FALSE;
++    glGetProgramiv(mPresentProg, GL_LINK_STATUS, &ok);
++    if (ok != GL_TRUE) {
++        char log[1024] = {};
++        GLsizei len = 0;
++        glGetProgramInfoLog(mPresentProg, sizeof(log) - 1, &len, log);
++        SPDLOG_ERROR("A30 present program link failed: {}", log);
++        glDeleteProgram(mPresentProg);
++        mPresentProg = 0;
++        return;
++    }
++
++    mPresentPosLoc = glGetAttribLocation(mPresentProg, "aPos");
++    mPresentUvLoc = glGetAttribLocation(mPresentProg, "aUv");
++    mPresentSamplerLoc = glGetUniformLocation(mPresentProg, "s");
++    mPresentUvScaleLoc = glGetUniformLocation(mPresentProg, "uUvScale");
++    mPresentUvOffsetLoc = glGetUniformLocation(mPresentProg, "uUvOffset");
++
++    static const GLfloat quad[] = {
++        // aPos.x, aPos.y, aUv.x, aUv.y
++        -1.0f, -1.0f, 0.0f, 1.0f, // window BL = game top-right
++        1.0f,  -1.0f, 0.0f, 0.0f, // window BR = game bottom-right
++        -1.0f, 1.0f,  1.0f, 1.0f, // window TL = game bottom-left
++        1.0f,  1.0f,  1.0f, 0.0f, // window TR = game top-left
++    };
++    glGenBuffers(1, &mPresentVbo);
++    glBindBuffer(GL_ARRAY_BUFFER, mPresentVbo);
++    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++}
++#endif // MIYOO_A30
++
++uint32_t GfxWindowBackendSDL2::GetScreenFramebuffer() {
++#if defined(MIYOO_A30)
++    return mScreenFbo;
++#else
++    return 0;
++#endif
++}
++
+ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bool startFullScreen, uint32_t width,
+                                 uint32_t height, int32_t posX, int32_t posY) {
+     mWindowWidth = width;
+@@ -392,9 +623,16 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+ #elif defined(USE_OPENGLES)
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++#if defined(MIYOO_A30)
++    // Miyoo A30 ships a GLES 2.0-only driver (libGLESv2.so.2); requesting a
++    // GLES 3.0 context would fail and no window/context would be created.
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
++#else
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+ #endif
++#endif
+ 
+ #ifdef _WIN32
+     // Use high-resolution mTimer by default on Windows 10 (so that NtSetTimerResolution (...) hacks are not needed)
+@@ -439,7 +677,14 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+         mWindowHeight = (int)canvasH;
+     }
+ #endif
++#if defined(MIYOO_A30)
++    // The A30 panel is physically 480x640 (portrait): swap the logical 640x480
++    // game window when handing the size to SDL. mWindowWidth/Height stay at the
++    // logical landscape size for every other calculation in the engine.
++    mWnd = SDL_CreateWindow(title, posX, posY, mWindowHeight, mWindowWidth, flags);
++#else
+     mWnd = SDL_CreateWindow(title, posX, posY, mWindowWidth, mWindowHeight, flags);
++#endif
+ #ifdef __EMSCRIPTEN__
+     em_ui_callback_func onCanvasResize = [](int, const EmscriptenUiEvent*, void* userData) -> EM_BOOL {
+         auto backend = static_cast<GfxWindowBackendSDL2*>(userData);
+@@ -472,7 +717,10 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+     }
+ 
+     if (use_opengl) {
+-#ifdef __EMSCRIPTEN__
++#if defined(MIYOO_A30)
++        // Keep the LOGICAL 640x480 dimensions: the drawable is the physical
++        // 480x640 portrait window, which is only used by the present pass.
++#elif defined(__EMSCRIPTEN__)
+         // Browser: window geometry is CSS points; the canvas backing store is scaled by the device pixel ratio.
+         SDL_GetWindowSize(mWnd, &mWindowWidth, &mWindowHeight);
+ #else
+@@ -488,6 +736,16 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
+         SDL_GL_MakeCurrent(mWnd, mCtx);
+         SDL_GL_SetSwapInterval(mVsyncEnabled ? 1 : 0);
+ 
++#if defined(MIYOO_A30)
++        // Fast3D fb 0 renders into this offscreen landscape buffer; the window
++        // only ever receives the rotated result in SwapBuffersBegin().
++        CreateScreenFramebuffer();
++        CreatePresentProgram();
++        SPDLOG_INFO("[a30] window/GL ready: renderer='{}' version='{}' logical={}x{} physical={}x{} screen_fbo={}",
++                    (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION), mWindowWidth,
++                    mWindowHeight, mWindowHeight, mWindowWidth, (unsigned)mScreenFbo);
++#endif
++
+         window_impl.Opengl = { mWnd, mCtx };
+         window_impl.Backend = WindowBackend::FAST3D_SDL_OPENGL;
+     } else if (use_vulkan) {
+@@ -612,7 +870,12 @@ void GfxWindowBackendSDL2::SetMouseCallbacks(bool (*onMouseButtonDown)(int btn),
+ }
+ 
+ void GfxWindowBackendSDL2::GetDimensions(uint32_t* width, uint32_t* height, int32_t* posX, int32_t* posY) {
+-#if defined(__APPLE__) && defined(__IOS__)
++#if defined(MIYOO_A30)
++    // Report the LOGICAL landscape game size, not the physical portrait
++    // drawable: the engine, ImGui and Fast3D fb 0 all live in 640x480 space.
++    *width = (uint32_t)mWindowWidth;
++    *height = (uint32_t)mWindowHeight;
++#elif defined(__APPLE__) && defined(__IOS__)
+     if (mRenderer != nullptr) {
+         // Metal: drawable pixels, not window points.
+         SDL_GetRendererOutputSize(mRenderer, static_cast<int*>((void*)width), static_cast<int*>((void*)height));
+@@ -634,7 +897,12 @@ void GfxWindowBackendSDL2::SetDimensions(uint32_t width, uint32_t height, int32_
+     mWindowHeight = height;
+     if (mWnd) {
+         SDL_SetWindowPosition(mWnd, posX, posY);
++#if defined(MIYOO_A30)
++        // Logical 640x480 -> physical portrait 480x640.
++        SDL_SetWindowSize(mWnd, mWindowHeight, mWindowWidth);
++#else
+         SDL_SetWindowSize(mWnd, mWindowWidth, mWindowHeight);
++#endif
+     }
+ }
+ 
+@@ -735,7 +1003,11 @@ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
+         case SDL_WINDOWEVENT:
+             switch (event.window.event) {
+                 case SDL_WINDOWEVENT_SIZE_CHANGED:
+-#if defined(__APPLE__) && defined(__IOS__)
++#if defined(MIYOO_A30)
++                    // Fixed physical portrait drawable; keep the logical
++                    // 640x480 dimensions the engine renders in.
++                    break;
++#elif defined(__APPLE__) && defined(__IOS__)
+                     if (mRenderer != nullptr) {
+                         // Metal: drawable pixels, not window points.
+                         SDL_GetRendererOutputSize(mRenderer, &mWindowWidth, &mWindowHeight);
+@@ -826,7 +1098,14 @@ static uint64_t qpc_to_100ns(uint64_t qpc) {
+     return qpc / qpc_freq * _100NANOSECONDS_IN_SECOND + qpc % qpc_freq * _100NANOSECONDS_IN_SECOND / qpc_freq;
+ }
+ 
+-void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
++#if defined(MIYOO_A30)
++// Provided by the game's src/port/os/Cont.cpp. Pumping SDL events and servicing
++// the pending controller read while the pacer sleeps stops a press made during
++// the wait from being held until the next frame.
++extern "C" int OS_SiService(void);
++#endif
++
++void GfxWindowBackendSDL2::SyncFramerateWithTime() {
+     uint64_t t = qpc_to_100ns(SDL_GetPerformanceCounter());
+ 
+     const int64_t next = previous_time + 10 * FRAME_INTERVAL_US_NUMERATOR / FRAME_INTERVAL_US_DENOMINATOR;
+@@ -842,8 +1121,26 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
+ #endif
+     if (left > 0) {
+ #ifndef _WIN32
++#if defined(MIYOO_A30)
++        // Sleep in short slices so input is pumped during the pacer's idle
++        // time. 2 ms keeps the added latency well below a frame while staying
++        // cheap enough for the A33.
++        while (left > 0) {
++            const int64_t slice = left < 2000000 ? left : 2000000;
++            const timespec spec = { 0, (long) (slice * 100) };
++            nanosleep(&spec, nullptr);
++            t = qpc_to_100ns(SDL_GetPerformanceCounter());
++            left = next - t;
++            if (left <= 0 || mWnd == nullptr) {
++                break;
++            }
++            HandleEvents();
++            OS_SiService();
++        }
++#else
+         const timespec spec = { 0, left * 100 };
+         nanosleep(&spec, nullptr);
++#endif
+ #else
+         // The accuracy of this mTimer seems to usually be within +- 1.0 ms
+         LARGE_INTEGER li;
+@@ -869,17 +1166,185 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
+     previous_time = t;
+ }
+ 
++
++#if defined(MIYOO_A30)
++extern "C" void A30PerfLog(const char* fmt, ...);
++#endif
++
+ void GfxWindowBackendSDL2::SwapBuffersBegin() {
++#if defined(MIYOO_A30)
++    // [a30perf] Flag the occasional long frame (pacing edges are ~41 ms; only
++    // real stalls are interesting). Shader compiles log their own line.
++    {
++        static uint64_t last = 0;
++        const uint64_t now = SDL_GetPerformanceCounter();
++        const uint64_t freq = SDL_GetPerformanceFrequency();
++        if (last != 0) {
++            const uint32_t ms = (uint32_t) ((now - last) * 1000 / freq);
++            if (ms > 60) {
++                A30PerfLog("[a30perf] hitch %ums", ms);
++            }
++        }
++        last = now;
++    }
++#endif
+     bool nextVsyncEnabled = Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_VSYNC_ENABLED, 1);
+ 
++#if defined(MIYOO_A30)
++    // The A30 renders at ~32 ms against a 33.3 ms panel refresh, so an
++    // occasional late frame blocks in the swap and becomes a 50 ms
++    // double-frame. Pace with SyncFramerateWithTime() instead and present
++    // without blocking, which keeps a late frame near 34 ms.
++    if (mVsyncEnabled) {
++        mVsyncEnabled = false;
++        SDL_GL_SetSwapInterval(0);
++        SDL_RenderSetVSync(mRenderer, 0);
++    }
++#else
+     if (mVsyncEnabled != nextVsyncEnabled) {
+         mVsyncEnabled = nextVsyncEnabled;
+         SDL_GL_SetSwapInterval(mVsyncEnabled ? 1 : 0);
+         SDL_RenderSetVSync(mRenderer, mVsyncEnabled ? 1 : 0);
+     }
++#endif
+ 
++#if defined(MIYOO_A30)
++    // --- Rotated present: offscreen 640x480 screen texture -> 480x640 window ---
++    // Everything (game + ImGui) has already been rendered into mScreenFbo.
++    // The engine caches a lot of GL state and only re-applies it when its own
++    // tracked value changes, so save/restore every bit of state we touch.
++    if (mPresentProg != 0 && mScreenTex != 0 && mScreenFbo != 0) {
++#if defined(MIYOO_A30)
++        // Note: glReadPixels(GL_DEPTH_COMPONENT) is not usable on this Mali
++        // driver (it returns all zeros), so the depth attachment is verified by
++        // querying GL_DEPTH_BITS in StartDrawToFramebuffer instead.
++#endif
++        GLint prevFbo = 0;
++        GLint prevProgram = 0;
++        GLint prevBuffer = 0;
++        GLint prevVao = 0;
++        GLint prevActiveTexture = GL_TEXTURE0;
++        GLint prevTexture = 0;
++        GLint prevViewport[4] = { 0, 0, 0, 0 };
++        GLint prevBlendSrc = GL_SRC_ALPHA;
++        GLint prevBlendDst = GL_ONE_MINUS_SRC_ALPHA;
++        GLint prevBlendSrcA = GL_SRC_ALPHA;
++        GLint prevBlendDstA = GL_ONE_MINUS_SRC_ALPHA;
++        const GLboolean wasDepthTest = glIsEnabled(GL_DEPTH_TEST);
++        const GLboolean wasCullFace = glIsEnabled(GL_CULL_FACE);
++        const GLboolean wasBlend = glIsEnabled(GL_BLEND);
++        const GLboolean wasScissor = glIsEnabled(GL_SCISSOR_TEST);
++
++        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
++        glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
++        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
++        glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &prevVao);
++        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
++        glGetIntegerv(GL_VIEWPORT, prevViewport);
++        glGetIntegerv(GL_BLEND_SRC_RGB, &prevBlendSrc);
++        glGetIntegerv(GL_BLEND_DST_RGB, &prevBlendDst);
++        glGetIntegerv(GL_BLEND_SRC_ALPHA, &prevBlendSrcA);
++        glGetIntegerv(GL_BLEND_DST_ALPHA, &prevBlendDstA);
++
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        glViewport(0, 0, mWindowHeight, mWindowWidth); // physical 480 x 640
++        glDisable(GL_DEPTH_TEST);
++        glDisable(GL_CULL_FACE);
++        glDisable(GL_SCISSOR_TEST);
++        glEnable(GL_BLEND);
++        glBlendFunc(GL_ONE, GL_ZERO); // straight copy, no blending
++
++        glUseProgram(mPresentProg);
++        glActiveTexture(GL_TEXTURE0);
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
++        glBindTexture(GL_TEXTURE_2D, mScreenTex);
++        glUniform1i(mPresentSamplerLoc, 0);
++
++        // The field and battles draw into the game's 296x200 camera viewport at
++        // (12,20), so the 640x480 screen texture carries a black N64 overscan
++        // bar on the left and right (24 px each) and top/bottom (40 px each).
++        // Zoom the present just enough that the side bars leave the panel: the
++        // sampled rect is the content width minus half a texel at each edge (so
++        // the bilinear tap cannot pull the black border in), scaled equally on
++        // both axes so the picture keeps its aspect and nothing is cropped.
++        // Screens with their own framing, and the in-game menu, keep the full
++        // frame.
++        float uvScale = 1.0f;
++        if (GameEngine_A30MenuIsOpen() == 0 && GameEngine_A30StandardViewport() != 0) {
++            const float inset = (float)mWindowWidth * (12.0f / 320.0f); // SCREEN_INSET_X scaled to the buffer
++            const float content = (float)mWindowWidth - 2.0f * inset;
++            uvScale = (content - 1.0f) / (float)mWindowWidth;
++        }
++        const float uvOffset = (1.0f - uvScale) * 0.5f;
++        if (mPresentUvScaleLoc >= 0) {
++            glUniform2f(mPresentUvScaleLoc, uvScale, uvScale);
++        }
++        if (mPresentUvOffsetLoc >= 0) {
++            glUniform2f(mPresentUvOffsetLoc, uvOffset, uvOffset);
++        }
++        // The zoom is not an integer scale, so sample bilinearly while it is on;
++        // the unzoomed present stays pixel-exact.
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, uvScale < 1.0f ? GL_LINEAR : GL_NEAREST);
++
++        // At this point the engine's VAO is normally bound; bind 0 so our
++        // vertex attrib setup cannot clobber its cached pointers.
++        glBindVertexArrayOES(0);
++        glBindBuffer(GL_ARRAY_BUFFER, mPresentVbo);
++        if (mPresentPosLoc >= 0) {
++            glEnableVertexAttribArray((GLuint)mPresentPosLoc);
++            glVertexAttribPointer((GLuint)mPresentPosLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
++                                  (const void*)0);
++        }
++        if (mPresentUvLoc >= 0) {
++            glEnableVertexAttribArray((GLuint)mPresentUvLoc);
++            glVertexAttribPointer((GLuint)mPresentUvLoc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
++                                  (const void*)(2 * sizeof(GLfloat)));
++        }
++
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++
++        if (mPresentPosLoc >= 0) {
++            glDisableVertexAttribArray((GLuint)mPresentPosLoc);
++        }
++        if (mPresentUvLoc >= 0) {
++            glDisableVertexAttribArray((GLuint)mPresentUvLoc);
++        }
++
++        // Restore engine-visible GL state (caches in gfx_opengl.cpp assume
++        // none of this changed since their last call).
++        glBindVertexArrayOES((GLuint)prevVao);
++        glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prevBuffer);
++        glBindTexture(GL_TEXTURE_2D, (GLuint)prevTexture);
++        glActiveTexture((GLenum)prevActiveTexture);
++        glUseProgram((GLuint)prevProgram);
++        glBlendFuncSeparate((GLenum)prevBlendSrc, (GLenum)prevBlendDst, (GLenum)prevBlendSrcA, (GLenum)prevBlendDstA);
++        if (!wasBlend) {
++            glDisable(GL_BLEND);
++        }
++        if (wasScissor) {
++            glEnable(GL_SCISSOR_TEST);
++        }
++        if (wasCullFace) {
++            glEnable(GL_CULL_FACE);
++        }
++        if (wasDepthTest) {
++            glEnable(GL_DEPTH_TEST);
++        }
++        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
++        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
++    }
++#endif
++
++#if defined(MIYOO_A30)
++    // Present as soon as the frame is ready, then use the pacer's idle time to
++    // pump input (see SyncFramerateWithTime). The wait is sliced so a press
++    // made during it is not held until the next frame.
++    SDL_GL_SwapWindow(mWnd);
++    SyncFramerateWithTime();
++#else
+     SyncFramerateWithTime();
+     SDL_GL_SwapWindow(mWnd);
++#endif
+ }
+ 
+ void GfxWindowBackendSDL2::SwapBuffersEnd() {
+@@ -915,6 +1380,28 @@ bool GfxWindowBackendSDL2::IsRunning() {
+ 
+ void GfxWindowBackendSDL2::Destroy() {
+     // TODO: destroy _any_ resources used by SDL
++#if defined(MIYOO_A30)
++    if (mPresentProg != 0) {
++        glDeleteProgram(mPresentProg);
++        mPresentProg = 0;
++    }
++    if (mPresentVbo != 0) {
++        glDeleteBuffers(1, &mPresentVbo);
++        mPresentVbo = 0;
++    }
++    if (mScreenFbo != 0) {
++        glDeleteFramebuffers(1, &mScreenFbo);
++        mScreenFbo = 0;
++    }
++    if (mScreenRbo != 0) {
++        glDeleteRenderbuffers(1, &mScreenRbo);
++        mScreenRbo = 0;
++    }
++    if (mScreenTex != 0) {
++        glDeleteTextures(1, &mScreenTex);
++        mScreenTex = 0;
++    }
++#endif
+     SDL_GL_DeleteContext(mCtx);
+     SDL_DestroyWindow(mWnd);
+     SDL_DestroyRenderer(mRenderer);
+diff --git a/src/fast/interpreter.cpp b/src/fast/interpreter.cpp
+index 1c16baa6739a02817ea39a0bad87897f7d0b15d7..f36a7fdcebd87c56ba6b2151e552ac0bfd038462 100644
+--- a/src/fast/interpreter.cpp
++++ b/src/fast/interpreter.cpp
+@@ -151,6 +151,7 @@ static constexpr float N64_PRIM_DEPTH_MAX = 32767.0f;
+ 
+ void Interpreter::Flush() {
+     if (mBufVboLen > 0) {
++
+         mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
+         LatchCombinerUniforms();
+         mRapi->SetTransformUniforms(mTransform);
+@@ -3617,6 +3618,17 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
+     bool use_fog = blend_src == G_BL_CLR_FOG || use_blend_color;
+     bool texture_edge = (mRdp->other_mode_l & CVG_X_ALPHA) == CVG_X_ALPHA;
+     bool use_noise = (mRdp->other_mode_l & (3U << G_MDSFT_ALPHACOMPARE)) == G_AC_DITHER;
++#if defined(MIYOO_A30)
++    // G_AC_DITHER is emulated as "alpha *= floor(random() + alpha)". The only
++    // random() available in GLSL ES 1.00 is the sin-based hash below, and on
++    // this Mali driver it evaluates to 0: every fragment with alpha < 1 is then
++    // multiplied to zero. That is what made the Star Spirits' fading message
++    // text (drawn at alpha 217/255) vanish completely, while full-alpha text
++    // survived. The reference port also ignores the effect rather than
++    // reproducing it, so skip the noise term here; the draw keeps its own
++    // alpha and the text is legible.
++    use_noise = false;
++#endif
+     bool use_2cyc = (mRdp->other_mode_h & (3U << G_MDSFT_CYCLETYPE)) == G_CYC_2CYCLE;
+     bool alpha_threshold = (mRdp->other_mode_l & (3U << G_MDSFT_ALPHACOMPARE)) == G_AC_THRESHOLD;
+     // A blender cycle computes (P * A + M * B) / (A + B), so P and M both sourcing
+@@ -6493,11 +6505,29 @@ static bool IsValidResolvedAddress(uintptr_t addr) {
+     HMODULE module = nullptr;
+     return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(addr), &module) != 0;
++#else
++#if defined(MIYOO_A30)
++    // dladdr() takes the dynamic-loader lock and is far too slow to run on every
++    // raw-texture bind: cutscenes that stream raw N64 textures call this per
++    // G_SETTIMG and it was measured at ~3.5 ms per call (78% of the frame).
++    // The result is stable for a given address, so memoize it.
++    static std::unordered_map<uintptr_t, bool> s_addrCache;
++    auto it = s_addrCache.find(addr);
++    if (it != s_addrCache.end()) {
++        return it->second;
++    }
++    Dl_info info;
++    const bool ok = dladdr(reinterpret_cast<void*>(addr), &info) != 0;
++    if (s_addrCache.size() < 8192) {
++        s_addrCache.emplace(addr, ok);
++    }
++    return ok;
+ #else
+     // For non-Windows platforms, check whether the address belongs to a loaded object.
+     Dl_info info;
+     return dladdr(reinterpret_cast<void*>(addr), &info) != 0;
+ #endif
++#endif
+ }
+ 
+ bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
+@@ -6514,10 +6544,9 @@ bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
+     rawTexMetdata.v_pixel_scale = 1;
+ 
+     if ((i & 1) != 1) {
++        std::shared_ptr<Fast::Texture> tex;
+         if (gfx_check_image_signature(imgData) == 1) {
+-            std::shared_ptr<Fast::Texture> tex =
+-                std::static_pointer_cast<Fast::Texture>(gfx->AcquireDrawTexture(imgData));
+-
++            tex = std::static_pointer_cast<Fast::Texture>(gfx->AcquireDrawTexture(imgData));
+             if (tex == nullptr) {
+                 (*cmd0)++;
+                 return false;
+@@ -7661,6 +7690,9 @@ void Interpreter::Init(class GfxWindowBackend* wapi, class GfxRenderingAPI* rapi
+     mWapi = wapi;
+     mRapi = rapi;
+     mWapi->Init(game_name, rapi->GetName(), start_in_fullscreen, width, height, posX, posY);
++    // Let the rendering API resolve fb 0 through the window backend (A30: the
++    // offscreen landscape screen FBO created by GfxWindowBackendSDL2::Init).
++    mRapi->SetWindowBackend(mWapi);
+     mRapi->Init();
+     mRapi->UpdateFramebufferParameters(0, width, height, 1, false, true, true, true);
+     mCurDimensions.internal_mul =
+@@ -7845,7 +7877,9 @@ void Interpreter::RunGuiOnly() {
+     // last frame are now safe to reuse.
+     TextureCacheReleaseDeferred();
+     mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, (float)mCurDimensions.height / mNativeDimensions.height);
+-    mRapi->ClearFramebuffer(true, true);
++    // Keep the colour buffer: GUI-only frames are used to present the in-game
++    // menu over the last game frame.
++    mRapi->ClearFramebuffer(false, true);
+     mRdp->viewport_or_scissor_changed = true;
+     mRenderingState.viewport = {};
+     mRenderingState.scissor = {};
+@@ -7855,7 +7889,7 @@ void Interpreter::RunGuiOnly() {
+ 
+     if (mRendersToFb) {
+         mRapi->StartDrawToFramebuffer(0, 1);
+-        mRapi->ClearFramebuffer(true, true);
++        mRapi->ClearFramebuffer(false, true);
+         if (mMsaaLevel > 1) {
+             if (!ViewportMatchesRendererResolution()) {
+                 mRapi->ResolveMSAAColorBuffer(mGameFbMsaaResolved, mGameFb);
+@@ -7875,6 +7909,14 @@ void Interpreter::RunGuiOnly() {
+     }
+ }
+ 
++
++#if defined(MIYOO_A30)
++// Defined by src/port/A30Menu.cpp: non-zero while the in-game menu is up, in
++// which case the game's display lists are not executed (the last frame stays on
++// screen and only the menu is drawn).
++extern "C" int GameEngine_A30MenuIsOpen(void);
++#endif
++
+ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements,
+                       const std::unordered_map<Gfx*, Gfx*>& dl_replacements) {
+     SpReset();
+@@ -7943,9 +7985,13 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
+     mRenderingState.scissor = {};
+ 
+     auto dbg = mGfxDebugger;
+-    g_exec_stack.start((F3DGfx*)commands);
+-    while (!g_exec_stack.cmd_stack.empty()) {
+-        auto cmd = g_exec_stack.cmd_stack.top();
++#if defined(MIYOO_A30)
++    if (GameEngine_A30MenuIsOpen() == 0)
++#endif
++    {
++        g_exec_stack.start((F3DGfx*)commands);
++        while (!g_exec_stack.cmd_stack.empty()) {
++            auto cmd = g_exec_stack.cmd_stack.top();
+ 
+         if (dbg->IsDebugging()) {
+             g_exec_stack.gfx_path.push_back(cmd);
+@@ -7961,7 +8007,8 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
+             }
+             g_exec_stack.gfx_path.pop_back();
+         }
+-        gfx_step();
++            gfx_step();
++        }
+     }
+ 
+     Flush();
+diff --git a/src/fast/shaders/opengl/default.shader.glsl b/src/fast/shaders/opengl/default.shader.glsl
+index fba5d7df9197a904c1e622f16b5a65018419e056..291166052ed32a065413c057ab50e1bc8d7558b5 100644
+--- a/src/fast/shaders/opengl/default.shader.glsl
++++ b/src/fast/shaders/opengl/default.shader.glsl
+@@ -84,10 +84,84 @@
+ 
+     @include("shaders/opengl/include/palette.glsli")
+ 
++@if(!es2)
+     // N64 RDP ordered-dither matrices (values 0..7); see applyRdpDither.
++    // GLSL ES 1.00 cannot express array constructors, so the A30 branch below
++    // uses ditherMagicValue()/ditherBayerValue() instead.
+     const int kDitherMagic[16] = int[16](0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0);
+     const int kDitherBayer[16] = int[16](0, 4, 1, 5, 6, 2, 7, 3, 1, 5, 0, 4, 7, 3, 6, 2);
++@end
++
++@if(es2)
++    // GLSL ES 1.00 (A30): no uint type, no bitwise operators and no array
++    // constructors, so the integer hash / const int[16] tables cannot be used.
++    // Same 0..7 output range, implemented with float maths only.
++    int ditherNoise(highp ivec2 p, highp int frame) {
++        highp vec2 pf = vec2(float(p.x), float(p.y));
++        highp float h = fract(sin(dot(pf, vec2(12.9898, 78.233)) + float(frame) * 0.61803398875) * 43758.5453);
++        return int(clamp(h, 0.0, 0.9999) * 8.0);
++    }
++
++    int ditherMagicValue(int k) {
++        if (k ==  0) return 0;
++        if (k ==  1) return 6;
++        if (k ==  2) return 1;
++        if (k ==  3) return 7;
++        if (k ==  4) return 4;
++        if (k ==  5) return 2;
++        if (k ==  6) return 5;
++        if (k ==  7) return 3;
++        if (k ==  8) return 3;
++        if (k ==  9) return 5;
++        if (k == 10) return 2;
++        if (k == 11) return 4;
++        if (k == 12) return 7;
++        if (k == 13) return 1;
++        if (k == 14) return 6;
++        return 0;
++    }
++
++    int ditherBayerValue(int k) {
++        if (k ==  0) return 0;
++        if (k ==  1) return 4;
++        if (k ==  2) return 1;
++        if (k ==  3) return 5;
++        if (k ==  4) return 6;
++        if (k ==  5) return 2;
++        if (k ==  6) return 7;
++        if (k ==  7) return 3;
++        if (k ==  8) return 1;
++        if (k ==  9) return 5;
++        if (k == 10) return 0;
++        if (k == 11) return 4;
++        if (k == 12) return 7;
++        if (k == 13) return 3;
++        if (k == 14) return 6;
++        return 2;
++    }
+ 
++    // RDP RGB dither + RGBA5551 quantization. mode: 0=magic square, 1=bayer,
++    // 2=noise (temporal), 3=disable (truncate only), >=4 = off (full precision).
++    vec3 applyRdpDither(vec3 color, float modeF, vec2 fragCoord, float noiseScaleV, int frameCountV) {
++        int mode = int(modeF + 0.5);
++        if (mode >= 4) {
++            return color;
++        }
++        vec2 nativeCoord = floor(fragCoord * noiseScaleV);
++        // was `ivec2(nativeCoord) & 3`; ES2 has no bitwise operators
++        ivec2 cell = ivec2(int(mod(nativeCoord.x, 4.0)), int(mod(nativeCoord.y, 4.0)));
++        float d = 0.0;
++        if (mode == 0) {
++            d = float(ditherMagicValue(cell.y * 4 + cell.x));
++        } else if (mode == 1) {
++            d = float(ditherBayerValue(cell.y * 4 + cell.x));
++        } else if (mode == 2) {
++            d = float(ditherNoise(ivec2(int(nativeCoord.x), int(nativeCoord.y)), frameCountV));
++        }
++        vec3 q = min(floor(clamp(color * 255.0 + d, 0.0, 255.0) / 8.0), 31.0);
++        return (q * 8.0 + floor(q / 4.0)) / 255.0;
++    }
++@else
+     // Integer hash for the G_CD_NOISE dither: robust per-pixel + per-frame value 0..7
+     // (a sin-based hash aliases to near-constant on some GPUs, washing the noise out).
+     int ditherNoise(highp ivec2 p, highp int frame) {
+@@ -120,6 +194,7 @@
+         vec3 q = min(floor(clamp(color * 255.0 + d, 0.0, 255.0) / 8.0), 31.0);
+         return (q * 8.0 + floor(q / 4.0)) / 255.0;
+     }
++@end
+ 
+     #define TEX_SIZE(tex) vec2(texture_width[tex], texture_height[tex])
+ 
+@@ -189,7 +264,11 @@
+ 
+                 @if(i == 0)
+                     @if(o_mip_lod)
+-                        vec4 texVal0 = textureLod(uTex0, vTexCoordAdj0, lodTile0);
++                        @if(es2)
++                            vec4 texVal0 = texture2DLodEXT(uTex0, vTexCoordAdj0, lodTile0);
++                        @else
++                            vec4 texVal0 = textureLod(uTex0, vTexCoordAdj0, lodTile0);
++                        @end
+                     @elseif(o_palette[0])
+                         vec4 texVal0 = paletteSample(uTex0, vTexCoordAdj0, texSize0, uPaletteParams[0]);
+                     @else
+@@ -204,10 +283,14 @@
+                 @end
+ 
+                 @if(o_masks[i])
+-                    @if(opengles) 
++                    @if(es2)
++                        // GLSL ES 1.00 has no textureSize(); the mask texture is
++                        // imported from the same RDP tile as texel @{i}, so it has
++                        // the same dimensions as texSize@{i} (the texture_width /
++                        // texture_height uniforms already hold them).
++                        vec2 maskSize@{i} = texSize@{i};
++                    @else
+                         vec2 maskSize@{i} = vec2(textureSize(uTexMask@{i}, 0));
+-                    @else 
+-                        vec2 maskSize@{i} = textureSize(uTexMask@{i}, 0);
+                     @end
+ 
+                     vec4 maskVal@{i} = hookTexture2D(@{i}, uTexMask@{i}, vTexCoordAdj@{i}, maskSize@{i});
+@@ -225,7 +308,11 @@
+ 
+         @if(o_mip_lod)
+             // TEXEL1 reads the next mip level of texture 0
+-            vec4 texVal1 = textureLod(uTex0, vTexCoordAdj0, lodTile1);
++            @if(es2)
++                vec4 texVal1 = texture2DLodEXT(uTex0, vTexCoordAdj0, lodTile1);
++            @else
++                vec4 texVal1 = textureLod(uTex0, vTexCoordAdj0, lodTile1);
++            @end
+         @end
+ 
+         @if(o_two_tile_lod)
+@@ -331,7 +418,16 @@
+         @end
+ 
+         @if(o_prim_depth)
+-            gl_FragDepth = prim_depth;
++            @if(es2_frag_depth)
++                // GL_EXT_frag_depth exposes gl_FragDepthEXT in GLSL ES 1.00
++                // (core gl_FragDepth only exists from ES 3.00).
++                gl_FragDepthEXT = prim_depth;
++            @elseif(es2)
++                // Driver has no GL_EXT_frag_depth (Mali GLES 2.0): ES 1.00
++                // cannot write depth at all, so leave the raster depth as-is.
++            @else
++                gl_FragDepth = prim_depth;
++            @end
+         @end
+     }
+ @end
+diff --git a/src/fast/shaders/opengl/include/fast3d_vs.glsli b/src/fast/shaders/opengl/include/fast3d_vs.glsli
+index f2354c40c61335c594fbcc9c13107c20d414c5f7..939703934bb019749591a1844222e588ef6999cf 100644
+--- a/src/fast/shaders/opengl/include/fast3d_vs.glsli
++++ b/src/fast/shaders/opengl/include/fast3d_vs.glsli
+@@ -6,6 +6,12 @@
+     // Matrix palette: 4 vec4 rows per slot; clip = obj.x*r0 + obj.y*r1 + obj.z*r2 + obj.w*r3
+     uniform vec4 uMtxPalette[32];
+     uniform vec4 uYScale;
++    @if(prim_vs_depth)
++    // G_ZS_PRIM sprite depth. Also declared (same precision) by the fragment
++    // stage and uniform-uploaded there; on GPUs without GL_EXT_frag_depth it is
++    // instead written in this vertex stage (see BuildVsShader prim_vs_depth).
++    uniform float prim_depth;
++    @end
+ 
+     // Game-bindable custom uniform registers; [0]-[1] are engine built-ins
+     // (frame/time/delta, resolution). See CustomUniforms in gfx_rendering_api.h.
+@@ -136,7 +142,13 @@
+             @if(o_lighting)
+                 // N64 RSP lighting: aShade carries the raw signed vertex normal
+                 vec3 litColor = uAmbient.rgb;
+-                for (int i = 0; i < uNumLights; i++) {
++                // Constant loop bound: GLSL ES 1.00 requires for-loops to have a
++                // constant bound (and uLights[] to be indexed by a
++                // constant-index-expression). GFX_MAX_GPU_LIGHTS == 32.
++                for (int i = 0; i < 32; i++) {
++                    if (i >= uNumLights) {
++                        break;
++                    }
+                     float intensity = 0.0;
+                     @if(o_point_lighting)
+                     if (uLights[i * 3].w > 0.5) {
+@@ -174,7 +186,29 @@
+             @end
+         @end
+         gl_Position = vec4(clipPos.x, clipPos.y * uYScale.x, clipPos.z, clipPos.w);
+-        @if(opengles)
++        @if(es2)
++        @if(no_zscale)
++            // A30: keep the un-compressed depth range. The device gets a real
++            // 24-bit depth buffer (OES packed depth-stencil), so the GLES
++            // z-range compression is not needed; with it, position depth and
++            // prim_depth (G_ZS_PRIM sprites) no longer agree and foreground
++            // characters were getting hidden behind backgrounds.
++        @else
++            // GLSL ES 1.00 has no float literal suffix: `0.3f` parses as
++            // `0.3` followed by the identifier `f` ("Expected token ';'").
++            gl_Position.z *= 0.3;
++        @end
++        @elseif(opengles)
+             gl_Position.z *= 0.3f;
+         @end
++        @if(prim_vs_depth)
++            // A30 (Mali-400 GLES 2.0, no GL_EXT_frag_depth): implement G_ZS_PRIM
++            // in the vertex stage. Window depth = 0.5*(z/w)+0.5 depends only on
++            // z/w, so forcing z/w = 2*prim_depth-1 makes every fragment of the
++            // sprite carry the prim_depth register value (its intended fixed
++            // depth), tested against the z-buffer — matching the N64 G_ZS_PRIM
++            // semantic — instead of the per-vertex geometry depth it would
++            // otherwise be left with (out of order + flickering sprites).
++            gl_Position.z = clipPos.w * (2.0 * prim_depth - 1.0);
++        @end
+     }
+diff --git a/src/fast/shaders/opengl/include/filter.glsli b/src/fast/shaders/opengl/include/filter.glsli
+index 23414cd106fa5ddc5c2e8e192a0184acf13ef0e2..a6d00b190224fd160a8b3d771908c9f021392e34 100644
+--- a/src/fast/shaders/opengl/include/filter.glsli
++++ b/src/fast/shaders/opengl/include/filter.glsli
+@@ -5,10 +5,16 @@
+     @include("shaders/opengl/include/noise.glsli")
+ 
+     vec4 fromLinear(vec4 linearRGB){
+-        bvec3 cutoff = lessThan(linearRGB.rgb, vec3(0.0031308));
+         vec3 higher = vec3(1.055)*pow(linearRGB.rgb, vec3(1.0/2.4)) - vec3(0.055);
+         vec3 lower = linearRGB.rgb * vec3(12.92);
+-        return vec4(mix(higher, lower, cutoff), linearRGB.a);
++        @if(es2)
++            // GLSL ES 1.00 has no mix(genType, genType, genBType) overload.
++            vec3 cutoff = vec3(1.0) - step(vec3(0.0031308), linearRGB.rgb);
++            return vec4(mix(higher, lower, cutoff), linearRGB.a);
++        @else
++            bvec3 cutoff = lessThan(linearRGB.rgb, vec3(0.0031308));
++            return vec4(mix(higher, lower, cutoff), linearRGB.a);
++        @end
+     }
+ 
+     vec4 filter3point(in sampler2D tex, in vec2 texCoord, in vec2 texSize) {
+diff --git a/src/fast/shaders/opengl/include/noise.glsli b/src/fast/shaders/opengl/include/noise.glsli
+index ad8b01afd375d8e0091c571655bed4664f5c1080..1361d4cd5d19f09d1e53f18e1a5c6eca60ce1092 100644
+--- a/src/fast/shaders/opengl/include/noise.glsli
++++ b/src/fast/shaders/opengl/include/noise.glsli
+@@ -1,4 +1,10 @@
+ @prism(type='fragment', name='Fast3D Noise', version='1.0.0', description='Hash-based random() used for N64 noise; expects frame_count/noise_scale uniforms', author='Fast3D')
++@if(es2)
++    // GLSL ES 1.00 has no uint/uvec/bitwise operators; float hash in [0,1).
++    float random(in highp vec3 value) {
++        return fract(sin(dot(value, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
++    }
++@else
+     float random(in highp vec3 value) {
+         highp uvec3 p = uvec3(ivec3(value));
+         highp uint h = p.x * 1597334677u ^ p.y * 3812015801u ^ p.z * 2654435761u;
+@@ -7,3 +13,4 @@
+         h ^= h >> 16u;
+         return float(h >> 22u) / 1024.0;
+     }
++@end
+diff --git a/src/fast/shaders/opengl/srgb.shader.glsl b/src/fast/shaders/opengl/srgb.shader.glsl
+index 9f69320a74b487de34a1eb2efcdebb287b5687b2..93777884fc6a72fcab68907266479f780da55aef 100644
+--- a/src/fast/shaders/opengl/srgb.shader.glsl
++++ b/src/fast/shaders/opengl/srgb.shader.glsl
+@@ -17,10 +17,16 @@
+     // Linear -> sRGB transfer (the gamma boost previously baked into every
+     // fragment shader via srgb_mode; now applied once as a fullscreen pass).
+     vec4 fromLinear(vec4 linearRGB){
+-        bvec3 cutoff = lessThan(linearRGB.rgb, vec3(0.0031308));
+         vec3 higher = vec3(1.055)*pow(linearRGB.rgb, vec3(1.0/2.4)) - vec3(0.055);
+         vec3 lower = linearRGB.rgb * vec3(12.92);
+-        return vec4(mix(higher, lower, cutoff), linearRGB.a);
++        @if(es2)
++            // GLSL ES 1.00 has no mix(genType, genType, genBType) overload.
++            vec3 cutoff = vec3(1.0) - step(vec3(0.0031308), linearRGB.rgb);
++            return vec4(mix(higher, lower, cutoff), linearRGB.a);
++        @else
++            bvec3 cutoff = lessThan(linearRGB.rgb, vec3(0.0031308));
++            return vec4(mix(higher, lower, cutoff), linearRGB.a);
++        @end
+     }
+ 
+     void main() {
+diff --git a/src/ship/audio/SDLAudioPlayer.cpp b/src/ship/audio/SDLAudioPlayer.cpp
+index d9f1e44d6dd27f2d50222004bc93f015a2ede15d..28dde424f7a4e62ae8a6be5096bcf244c3305800 100644
+--- a/src/ship/audio/SDLAudioPlayer.cpp
++++ b/src/ship/audio/SDLAudioPlayer.cpp
+@@ -45,10 +45,27 @@ bool SDLAudioPlayer::DoInit() {
+ 
+     SPDLOG_INFO("SDL Audio initialized: {} channels, {} Hz", mNumChannels, this->GetSampleRate());
+ 
++#if defined(MIYOO_A30)
++    // A30: leave the device paused. The engine creates the game's audio thread
++    // about a second later, and letting ALSA consume an empty queue until then
++    // produced the startup "underrun occurred" messages. GameEngine::AudioInit
++    // primes the queue and calls StartPlayback() once the audio system exists.
++    SDL_PauseAudioDevice(mDevice, 1);
++    mStarted = false;
++#else
+     SDL_PauseAudioDevice(mDevice, 0);
++#endif
+     return true;
+ }
+ 
++void SDLAudioPlayer::StartPlayback() {
++    if (mDevice == 0 || mStarted) {
++        return;
++    }
++    SDL_PauseAudioDevice(mDevice, 0);
++    mStarted = true;
++}
++
+ int SDLAudioPlayer::Buffered() {
+     return SDL_GetQueuedAudioSize(mDevice) / (sizeof(int16_t) * mNumChannels);
+ }
+diff --git a/src/ship/window/gui/Gui.cpp b/src/ship/window/gui/Gui.cpp
+index 47cf44e8b236e85d911649f74d24f5da9ff96d34..dcd064e407b284acb1c2184f35e40bc15117061f 100644
+--- a/src/ship/window/gui/Gui.cpp
++++ b/src/ship/window/gui/Gui.cpp
+@@ -199,6 +199,11 @@ void Gui::UpdateGamepadNavigation() {
+     }
+ }
+ 
++#if defined(MIYOO_A30)
++// Implemented in the game's src/port/A30Menu.cpp.
++extern "C" void GameEngine_A30MenuDraw(void);
++#endif
++
+ void Gui::DrawMenu() {
+     // Per frame: popups (boot prompts, the file browser) have no open/close event to hook.
+     UpdateGamepadNavigation();
+@@ -241,6 +246,10 @@ void Gui::DrawMenu() {
+ 
+     ImGui::DockSpace(dockId, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_None | ImGuiDockNodeFlags_NoDockingInCentralNode);
+ 
++#if !defined(MIYOO_A30)
++    // A30: HOME arrives as a key / gamepad-back event. On the handheld the
++    // Port Menu has no place, so the toggle (Escape, F1, gamepad-back) must
++    // not be able to open it.
+     if (ImGui::IsKeyPressed(TOGGLE_BTN, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+         (ImGui::IsKeyPressed(TOGGLE_PAD_BTN, false) &&
+          Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_IMGUI_CONTROLLER_NAV, 0))) {
+@@ -258,6 +267,7 @@ void Gui::DrawMenu() {
+             mImGuiIo->ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+         }
+     }
++#endif // !MIYOO_A30
+ 
+     // Mac interprets this as cmd+r when io.ConfigMacOSXBehavior is on (on by default)
+     if ((ImGui::IsKeyDown(ImGuiKey_LeftCtrl) || ImGui::IsKeyDown(ImGuiKey_RightCtrl)) &&
+@@ -283,6 +293,10 @@ void Gui::DrawMenu() {
+     }
+ 
+     ImGui::End();
++
++#if defined(MIYOO_A30)
++    GameEngine_A30MenuDraw();
++#endif
+ }
+ 
+ void Gui::HandleMouseCapture() {
