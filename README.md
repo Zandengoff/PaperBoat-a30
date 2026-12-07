@@ -55,6 +55,20 @@ Technical notes and verified results: [`docs/A30.md`](docs/A30.md)
 
 ## Install
 
+### ROM requirements
+
+| | |
+| --- | --- |
+| Game | Paper Mario (USA) |
+| Revision | 1.0 |
+| CRC32 | `A7F5CD7E` |
+| SHA1 | `3837F44CDA784B466C9A2D99DF70D77C322B97A0` |
+| Format | `.z64` (big-endian) |
+
+The port also accepts a byte-swapped `.v64`/`.n64` copy of the same ROM
+(CRC32 `D56D1C89`, SHA1 `77693A00418A9D8971B7A005F2001D997E359BFF`).
+`config.yml` maps both to the same assets.
+
 1. Download `PaperBoat-A30.zip` from this repository's
    [Releases](https://github.com/Zandengoff/PaperBoat-a30/releases).
 2. Extract it into `/mnt/SDCARD/Roms/A30PORTS/`.

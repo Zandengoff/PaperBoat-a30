@@ -95,9 +95,11 @@ A30PORTS/
 Launch it from **Games → Ports**. The first run extracts the ROM to
 `paperboat.o2r`; that takes several minutes on the device.
 
-`config.yml` accepts both the standard US dump and the alternate US dump used
-by the port's test unit (see `rom-config.yml`). Delete `paperboat.o2r` if you
-want to re-extract.
+The supplied ROM must be **Paper Mario (USA) v1.0**: CRC32 `A7F5CD7E`, SHA1
+`3837F44CDA784B466C9A2D99DF70D77C322B97A0` (`.z64`). A byte-swapped
+`.v64`/`.n64` copy of the same dump is also accepted: CRC32 `D56D1C89`, SHA1
+`77693A00418A9D8971B7A005F2001D997E359BFF`. Both entries are in
+`rom-config.yml`. Delete `paperboat.o2r` if you want to re-extract.
 
 ## Known limitation
 
