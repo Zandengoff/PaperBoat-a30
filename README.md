@@ -1,116 +1,135 @@
-# PaperBoat
-*Harbour Masters port of Paper Mario 64*
+# Paper Boat — Miyoo A30
 
-Developers:
-* Bass3l
-* JeodC
-* KiritoDv
-* Caladius
+A Miyoo A30 port of [PaperBoat](https://github.com/HarbourMasters/PaperBoat), the
+native Paper Mario 64 decompilation port built on libultraship and Torch.
 
-## Website & Discord
-Official Website: https://www.harbourmasters.org/
+This repository is the A30 fork. The upstream project, its documentation and
+its releases live here: **https://github.com/HarbourMasters/PaperBoat**
 
-Official Discord: https://discord.gg/harbourmasters
+> [!IMPORTANT]
+> **AI Disclosure — this is a heavily AI-assisted fork.**
+>
+> The A30 platform integration, the
+> build system and toolchain plumbing, the libultraship/Torch patches, the
+> device menu and boot/extraction UI, much of the port-specific C/C++ code, and
+> this documentation were produced largely with AI coding agents under human
+> direction, review, and hardware testing.
+>
+> AI-generated code can be incorrect, insecure, incomplete, or incompatible
+> with your device or setup. Treat this port as experimental. The human
+> maintainer is responsible for what is published here, but no warranty of any
+> kind is provided. Review the code before relying on it.
+>
+> This fork is **not** endorsed by, affiliated with, or supported by Harbour
+> Masters, Nintendo, or the upstream PaperBoat maintainers. If you are not
+> comfortable with AI-generated code, use the upstream project instead.
 
-*If you're having any trouble after reading through this `README`, feel free ask for help in the PaperBoat text channels. Please keep in mind that we do not condone piracy.*
+## What this is
 
-# Quick Start
+- A port of PaperBoat to the **Miyoo A30** (ARMv7, Mali-400, 480×640 panel,
+  glibc 2.23 / Linux 3.4, spruceOS).
+- The desktop, macOS and console builds are left untouched; all A30 work is
+  behind `MIYOO_A30`.
+- **No ROM, game assets, or copyrighted files are included.** You must supply
+  your own supported Paper Mario 64 US dump.
+- Not affiliated with Nintendo or Harbour Masters.
 
-PaperBoat does not include any copyrighted assets.  You are required to provide a supported copy of the game.
+## A30 port features
 
-### 1. Verify your ROM dump
-US SHA1 Hash: `3837f44cda784b466c9a2d99df70d77c322b97a0`
-You can verify you have dumped a supported copy of the game by using the compatibility checker at https://paperboat.equipment/.
+- 640×480 virtual framebuffer rendered and rotated into the A30's 480×640
+  panel, with a GLES2 path for the Mali-400.
+- Correct depth attachment and scene ordering (the original packed
+  depth/stencil attachment silently failed on this driver).
+- Full-framebuffer fades and overlays, plus present-time handling for the N64
+  overscan bars.
+- Shader warm-up during boot and prefetched damage-label assets to avoid
+  first-use hitching.
+- Handheld boot/extraction flow with on-screen progress and failure screens.
+- In-game menu (**HOME**): RESUME, CONTROLS, EXIT GAME.
+- Persisted controller mapping tailored to the A30.
+- A30 graphics defaults for mipmaps, texture filtering and MSAA, applied only
+  when `paperboat.cfg.json` does not already set them.
+- Asset-existence checks that avoid loading resources just to test for them.
 
-### 2. Download PaperBoat from [Releases](https://github.com/HarbourMasters/PaperBoat/releases)
+Technical notes and verified results: [`docs/A30.md`](docs/A30.md)
 
-### 3. Launch the Game!
-#### Windows
-* Extract the zip
-* Launch `paperboat.exe`
+## Install
 
-#### Linux
-* Place your supported copy of the game in the same folder as the appimage.
-* Execute `paperboat.appimage`. You may have to `chmod +x` the appimage via terminal.
+1. Download `PaperBoat-A30.zip` from this repository's
+   [Releases](https://github.com/Zandengoff/PaperBoat-a30/releases).
+2. Extract it into `/mnt/SDCARD/Roms/A30PORTS/`.
+3. Put your supported `baserom.us.z64` in the `Paper Boat/` directory.
+4. Launch **Paper Boat** from **Games → Ports**.
 
-#### macOS
-* Run `paperboat.app`.
-* When prompted, select your supported copy of the game.
+Expected layout:
 
-### 4. Play!
+```
+A30PORTS/
+  Paper Boat.sh
+  Paper Boat/
+    paperboat
+    paperboat.o2r
+    config.yml
+    baserom.us.z64     # supplied by you
+```
 
-Congratulations, you are now sailing with PaperBoat! Have fun!
+The first launch extracts the ROM to `paperboat.o2r`, which takes several
+minutes on the device. The included `config.yml` accepts the standard US dump
+and the alternate US dump used during development.
 
-# Miyoo A30 Port
+## Controls
 
-This fork adds a Miyoo A30 (ARMv7, Mali-400, 480×640) port. The A30 build is
-kept behind `MIYOO_A30`, so desktop builds are unaffected.
+| Action | A30 control |
+| --- | --- |
+| Move | Analog stick / D-pad |
+| Jump, talk | A |
+| Hammer | B |
+| Partner | Y |
+| Ability | X |
+| Menus | L1 / R1 |
+| Page, tabs | L2 |
+| Status bar | R2 or Select |
+| Pause | Start |
+| In-game menu | HOME |
 
-* Build and install: [`port/miyooa30/README.md`](port/miyooa30/README.md)
-* Technical notes and current status: [`docs/A30.md`](docs/A30.md)
+Controls can be rebound from **HOME → CONTROLS**.
 
-The port needs small changes in the `libultraship` and `torch` submodules;
-they are stored as patches in `port/miyooa30/patches/` and applied with
-`port/miyooa30/apply-patches.sh`.
+## Build from source
 
-# Configuration
+The A30 build needs a GCC 13.3 ARM cross toolchain and the A30 root
+filesystem, packaged as the `a30-toolchain` Docker image.
 
-### Default keyboard configuration
-| N64 | A | B | Z | Start | Analog stick | C buttons | D-Pad |
-| - | - | - | - | - | - | - | - |
-| Keyboard | X | C | Z | Space | WASD | Arrow keys | TFGH |
+```sh
+git submodule update --init --recursive
+port/miyooa30/apply-patches.sh
+port/miyooa30/build.sh
+```
 
-### Other shortcuts
-| Keys | Action |
-| - | - |
-| Esc | Toggle menubar |
-| F11 | Fullscreen |
-| Tab | Toggle Alternate assets |
-| Ctrl+R | Reset |
+Full requirements, layout and troubleshooting:
+[`port/miyooa30/README.md`](port/miyooa30/README.md)
 
-### Graphics Backends
-Currently, there are three rendering APIs supported: DirectX 11 (Windows), OpenGL (all platforms), and Metal (macOS). You can change which API to use in the `Settings` menu of the menubar, which requires a restart.
+The libultraship and Torch changes are kept as patches in
+`port/miyooa30/patches/` so a normal clone can reproduce the working tree.
 
-If you're having an issue with crashing, you can also change the API manually in the `paperboat.cfg.json` file by finding the `"Backend": {` section and updating the backend ID and name. Be sure to use one of the valid values:
+## Known limitations
 
-- `0` = DirectX 11 (default on Windows)
-- `1` = OpenGL
-- `2` = Metal (default on macOS)
+- The Mali-400 is OpenGL ES 2.0 only. N64 framebuffer-copy effects (pause blur
+  and some transitions) are not reproduced yet, and MSAA is effectively
+  disabled.
+- This is a work-in-progress port; expect rough edges and verify behaviour on
+  your own device.
 
-# Custom Assets
+## Upstream and credits
 
-Custom assets are packed in `.o2r` or `.otr` files. To use custom assets, place them in the `mods` folder.
+- [HarbourMasters/PaperBoat](https://github.com/HarbourMasters/PaperBoat) —
+  upstream project, builds and releases
+- [pmret/papermario](https://github.com/pmret/papermario) — Paper Mario 64
+  decompilation
+- [bates64/papermario-dx](https://github.com/bates64/papermario-dx) — Paper
+  Mario DX
+- [Kenix3/libultraship](https://github.com/Kenix3/libultraship) — runtime and
+  renderer
+- [HarbourMasters/Torch](https://github.com/HarbourMasters/Torch) — asset
+  extraction
 
-If you're interested in creating and/or packing your own custom asset `.o2r`/`.otr` files, check out the following tools:
-* [**retro - OTR and O2R generator**](https://github.com/HarbourMasters64/retro)
-* [**fast64 - Blender plugin (Note that PM64 is not fully supported at this time)**](https://github.com/HarbourMasters/fast64)
-
-# Development
-
-### Building
-If you want to manually compile PaperBoat, please consult the [building instructions](docs/BUILDING.md).
-
-### Playtesting
-If you want to playtest a continuous integration build, you can find them at the links below. Keep in mind that these are for playtesting only, and you will likely encounter bugs and possibly crashes.
-
-* [Windows](https://nightly.link/HarbourMasters/PaperBoat/workflows/build/develop/Paperboat-windows.zip)
-* [macOS](https://nightly.link/HarbourMasters/PaperBoat/workflows/build/develop/Paperboat-mac.zip)
-* [Linux](https://nightly.link/HarbourMasters/PaperBoat/workflows/build/develop/Paperboat-linux.zip)
-
-<a href="https://github.com/Kenix3/libultraship/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/poweredbylus.darkmode.png">
-    <img alt="Powered by libultraship" src="./docs/poweredbylus.lightmode.png">
-  </picture>
-</a>
-
-# Special Thanks:
-
-This wouldn't have been possible without your amazing work:
-
-* [The Paper Mario decomp team](https://github.com/pmret/papermario)
-* [The Paper Mario DX team](https://github.com/bates64/papermario-dx)
-
-# AI Disclosure
-
-PaperBoat accepts pull requests that use AI, within policy guidelines. For more information please see the HarbourMasters [AI Policy](https://github.com/HarbourMasters/code-of-conduct/blob/main/AI_POLICY.md).
+See [`LICENSE`](LICENSE) for the upstream license.
